@@ -14,35 +14,104 @@ export interface ExecResult {
   stderr: string;
 }
 
+function decodeXmlEntities(text: string): string {
+  return text
+    .replace(/_x000D__x000A_/gi, '\n')
+    .replace(/_x000A_/gi, '\n')
+    .replace(/_x000D_/gi, '\n')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&amp;/g, '&');
+}
+
+/**
+ * Cleans PowerShell CLIXML stderr output (e.g. `#< CLIXML <Objs ...><Obj S="progress" ...>`).
+ * Preserves real `<S S="Error">` error messages while stripping verbose progress records.
+ * Non-CLIXML strings are returned untouched.
+ */
+export function stripPowerShellClixmlProgress(raw: string): string {
+  const trimmedStart = raw.replace(/^\uFEFF/, '').trimStart();
+  if (!trimmedStart.startsWith('#< CLIXML')) {
+    return raw;
+  }
+
+  const errorLines: string[] = [];
+  const errorTagRe = /<S\s+S="Error">([\s\S]*?)<\/S>/gi;
+  let match: RegExpExecArray | null;
+  while ((match = errorTagRe.exec(trimmedStart)) !== null) {
+    const decoded = decodeXmlEntities(match[1]).trim();
+    if (decoded) {
+      errorLines.push(decoded);
+    }
+  }
+  if (errorLines.length > 0) {
+    return errorLines.join('\n');
+  }
+
+  // Strip complete or truncated progress objects and the outer CLIXML envelope
+  const cleaned = trimmedStart
+    .replace(/^#<\s*CLIXML\s*/i, '')
+    .replace(/<Obj\s+S="progress"[\s\S]*?<\/Obj>/gi, '')
+    .replace(/<Obj\s+S="progress"[\s\S]*$/i, '')
+    .replace(/<\/?Objs\b[^>]*>/gi, '')
+    .trim();
+
+  return cleaned;
+}
+
+export function buildPowerShellWrapper(script: string): string {
+  return [
+    "$ProgressPreference = 'SilentlyContinue'",
+    '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
+    '$OutputEncoding = [System.Text.Encoding]::UTF8',
+    script,
+  ].join('\n');
+}
+
 export function execCmd(
   file: string,
   args: string[],
   options?: { timeoutMs?: number; cwd?: string; env?: NodeJS.ProcessEnv }
 ): Promise<ExecResult> {
+  const timeoutMs = options?.timeoutMs ?? 30000;
   return new Promise((resolve) => {
     execFile(
       file,
       args,
       {
-        timeout: options?.timeoutMs ?? 30000,
+        timeout: timeoutMs,
         cwd: options?.cwd,
         env: options?.env ?? process.env,
         windowsHide: true,
         maxBuffer: 8 * 1024 * 1024,
       },
       (err, stdout, stderr) => {
+        const cleanedStderr = stripPowerShellClixmlProgress(String(stderr ?? ''));
         if (!err) {
-          resolve({ code: 0, stdout: String(stdout ?? ''), stderr: String(stderr ?? '') });
+          resolve({ code: 0, stdout: String(stdout ?? ''), stderr: cleanedStderr });
           return;
         }
-        const exitCode =
-          typeof (err as NodeJS.ErrnoException & { code?: number | string }).code === 'number'
-            ? ((err as NodeJS.ErrnoException & { code?: number }).code ?? 1)
-            : 1;
+        const execErr = err as NodeJS.ErrnoException & {
+          code?: number | string | null;
+          killed?: boolean;
+          signal?: NodeJS.Signals | null;
+        };
+        const exitCode = typeof execErr.code === 'number' ? execErr.code : 1;
+        const stderrTrimmed = cleanedStderr.trim();
+        let finalStderr: string;
+        if (execErr.killed) {
+          const sigPart = execErr.signal ? `, signal=${execErr.signal}` : '';
+          const timeoutPrefix = `命令执行超时 (${timeoutMs}ms${sigPart})`;
+          finalStderr = stderrTrimmed ? `${timeoutPrefix}: ${stderrTrimmed}` : timeoutPrefix;
+        } else {
+          finalStderr = stderrTrimmed || execErr.message || '';
+        }
         resolve({
           code: exitCode,
           stdout: String(stdout ?? ''),
-          stderr: String(stderr || err.message || ''),
+          stderr: finalStderr,
         });
       }
     );
@@ -51,7 +120,7 @@ export function execCmd(
 
 /**
  * Runs a PowerShell script safely using UTF-16LE Base64 -EncodedCommand and forces UTF-8 console output.
- * Prevents quoting/escaping bugs and GBK garbled output on Chinese Windows systems.
+ * Prevents quoting/escaping bugs, CLIXML progress noise, and GBK garbled output on Chinese Windows systems.
  */
 export async function runPowerShell(
   script: string,
@@ -65,12 +134,7 @@ export async function runPowerShell(
     };
   }
 
-  const wrapped = [
-    '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
-    '$OutputEncoding = [System.Text.Encoding]::UTF8',
-    script,
-  ].join('\n');
-
+  const wrapped = buildPowerShellWrapper(script);
   const encoded = Buffer.from(wrapped, 'utf16le').toString('base64');
   return execCmd(
     'powershell.exe',

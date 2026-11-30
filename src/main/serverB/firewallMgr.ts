@@ -29,7 +29,7 @@ export async function listSshFirewallRules(): Promise<FirewallRuleInfo[]> {
     ConvertTo-Json -InputObject $result -Compress
   `;
 
-  const res = await runPowerShell(psScript, 15000);
+  const res = await runPowerShell(psScript, 20000);
   if (res.code !== 0 || !res.stdout.trim()) {
     return [];
   }
@@ -40,6 +40,59 @@ export async function listSshFirewallRules(): Promise<FirewallRuleInfo[]> {
   } catch {
     return [];
   }
+}
+
+/**
+ * Builds an idempotent PowerShell script to allow an inbound TCP or UDP port without N+1 CIM queries.
+ * Queries Get-NetFirewallPortFilter once in bulk, filters in memory, and only resolves associated rules
+ * for the few matching port filters.
+ */
+export function buildAllowFirewallPortScript(params: {
+  protocol: 'TCP' | 'UDP';
+  port: number;
+  ruleName: string;
+  displayName: string;
+}): string {
+  const { protocol, port, ruleName, displayName } = params;
+  return `
+    $ErrorActionPreference = 'Stop'
+    $matchingEnabled = $null
+    $matchingDisabled = $null
+
+    $matchingFilters = @(Get-NetFirewallPortFilter -ErrorAction SilentlyContinue | Where-Object {
+      ($_.Protocol -eq '${protocol}' -or $_.Protocol -eq 'Any') -and
+      ($_.LocalPort -contains '${port}' -or $_.LocalPort -eq '${port}')
+    })
+
+    foreach ($pf in $matchingFilters) {
+      $rulesForFilter = @(Get-NetFirewallRule -AssociatedNetFirewallPortFilter $pf -ErrorAction SilentlyContinue)
+      foreach ($r in $rulesForFilter) {
+        if ($r.Direction.ToString() -eq 'Inbound' -and $r.Action.ToString() -eq 'Allow') {
+          if ($r.Enabled.ToString() -eq 'True') {
+            $matchingEnabled = $r
+            break
+          } elseif ($null -eq $matchingDisabled) {
+            $matchingDisabled = $r
+          }
+        }
+      }
+      if ($null -ne $matchingEnabled) { break }
+    }
+
+    if ($null -ne $matchingEnabled) {
+      Write-Output "REUSED:$($matchingEnabled.Name)"
+    } elseif ($null -ne $matchingDisabled) {
+      Enable-NetFirewallRule -Name $matchingDisabled.Name
+      Write-Output "ENABLED:$($matchingDisabled.Name)"
+    } else {
+      $staleSameName = Get-NetFirewallRule -Name '${ruleName}' -ErrorAction SilentlyContinue
+      if ($null -ne $staleSameName) {
+        Remove-NetFirewallRule -Name '${ruleName}' -ErrorAction SilentlyContinue
+      }
+      New-NetFirewallRule -Name '${ruleName}' -DisplayName '${displayName}' -Enabled True -Direction Inbound -Protocol ${protocol} -Action Allow -LocalPort ${port} | Out-Null
+      Write-Output "CREATED:${ruleName}"
+    }
+  `;
 }
 
 export async function allowFirewallPort(port: number): Promise<ActionResult> {
@@ -58,34 +111,14 @@ export async function allowFirewallPort(port: number): Promise<ActionResult> {
   // 1. If any enabled Inbound Allow rule already covers TCP <port>, reuse it without creating duplicates.
   // 2. If a disabled Inbound Allow rule already exists for TCP <port>, re-enable it in place.
   // 3. Only create a new rule if none exists.
-  const psScript = `
-    $ErrorActionPreference = 'Stop'
-    $allInbound = Get-NetFirewallRule -Direction Inbound -Action Allow -ErrorAction SilentlyContinue
-    $matchingEnabled = $null
-    $matchingDisabled = $null
-    foreach ($r in $allInbound) {
-      $pf = $r | Get-NetFirewallPortFilter -ErrorAction SilentlyContinue
-      if ($pf -and ($pf.Protocol -eq 'TCP' -or $pf.Protocol -eq 'Any') -and ($pf.LocalPort -contains '${port}' -or $pf.LocalPort -eq '${port}')) {
-        if ($r.Enabled.ToString() -eq 'True') {
-          $matchingEnabled = $r
-          break
-        } elseif ($null -eq $matchingDisabled) {
-          $matchingDisabled = $r
-        }
-      }
-    }
-    if ($null -ne $matchingEnabled) {
-      Write-Output "REUSED:$($matchingEnabled.Name)"
-    } elseif ($null -ne $matchingDisabled) {
-      Enable-NetFirewallRule -Name $matchingDisabled.Name
-      Write-Output "ENABLED:$($matchingDisabled.Name)"
-    } else {
-      New-NetFirewallRule -Name '${ruleName}' -DisplayName '${displayName}' -Enabled True -Direction Inbound -Protocol TCP -Action Allow -LocalPort ${port} | Out-Null
-      Write-Output "CREATED:${ruleName}"
-    }
-  `;
+  const psScript = buildAllowFirewallPortScript({
+    protocol: 'TCP',
+    port,
+    ruleName,
+    displayName,
+  });
 
-  const res = await runPowerShell(psScript, 15000);
+  const res = await runPowerShell(psScript, 30000);
   if (res.code !== 0) {
     const msg = `放行防火墙端口 ${port} 失败: ${res.stderr.trim() || res.stdout.trim()}`;
     logger.error('serverB', msg);
@@ -128,34 +161,14 @@ export async function allowUdpFirewallPort(port: number): Promise<ActionResult> 
   const ruleName = `Hysteria2-UDP-${port}`;
   const displayName = `SSH Relay Studio QUIC (UDP ${port})`;
 
-  const psScript = `
-    $ErrorActionPreference = 'Stop'
-    $allInbound = Get-NetFirewallRule -Direction Inbound -Action Allow -ErrorAction SilentlyContinue
-    $matchingEnabled = $null
-    $matchingDisabled = $null
-    foreach ($r in $allInbound) {
-      $pf = $r | Get-NetFirewallPortFilter -ErrorAction SilentlyContinue
-      if ($pf -and ($pf.Protocol -eq 'UDP' -or $pf.Protocol -eq 'Any') -and ($pf.LocalPort -contains '${port}' -or $pf.LocalPort -eq '${port}')) {
-        if ($r.Enabled.ToString() -eq 'True') {
-          $matchingEnabled = $r
-          break
-        } elseif ($null -eq $matchingDisabled) {
-          $matchingDisabled = $r
-        }
-      }
-    }
-    if ($null -ne $matchingEnabled) {
-      Write-Output "REUSED:$($matchingEnabled.Name)"
-    } elseif ($null -ne $matchingDisabled) {
-      Enable-NetFirewallRule -Name $matchingDisabled.Name
-      Write-Output "ENABLED:$($matchingDisabled.Name)"
-    } else {
-      New-NetFirewallRule -Name '${ruleName}' -DisplayName '${displayName}' -Enabled True -Direction Inbound -Protocol UDP -Action Allow -LocalPort ${port} | Out-Null
-      Write-Output "CREATED:${ruleName}"
-    }
-  `;
+  const psScript = buildAllowFirewallPortScript({
+    protocol: 'UDP',
+    port,
+    ruleName,
+    displayName,
+  });
 
-  const res = await runPowerShell(psScript, 15000);
+  const res = await runPowerShell(psScript, 30000);
   if (res.code !== 0) {
     const msg = `放行防火墙 UDP 端口 ${port} 失败: ${res.stderr.trim() || res.stdout.trim()}`;
     logger.error('serverB', msg);
@@ -211,7 +224,7 @@ export async function disablePort22FirewallRule(): Promise<ActionResult> {
     Write-Output ($disabled -join ',')
   `;
 
-  const res = await runPowerShell(psScript, 15000);
+  const res = await runPowerShell(psScript, 20000);
   if (res.code !== 0) {
     const msg = `禁用旧 22 端口规则失败: ${res.stderr.trim() || res.stdout.trim()}`;
     logger.error('serverB', msg);
