@@ -274,6 +274,78 @@ describe('LocalProxyBalancer', () => {
     expect(capturedPort).toBe(8080);
     expect(receivedHttp).toContain('GET /test?q=1 HTTP/1.1');
     expect(receivedHttp).not.toContain('Proxy-Connection');
+    expect(receivedHttp).toContain('Connection: close');
     expect(response).toContain('HTTP/1.1 200 OK');
+  });
+
+  it('encodes IPv6 HTTP CONNECT targets as SOCKS5 ATYP=0x04 packets', async () => {
+    let capturedAtyp = 0;
+    let capturedAddrBytes = Buffer.alloc(0);
+    let capturedPort = 0;
+
+    const mockSocks5 = await new Promise<{ port: number }>((resolve, reject) => {
+      const srv = net.createServer((socket) => {
+        let stage = 0;
+        socket.on('data', (chunk) => {
+          if (stage === 0) {
+            stage = 1;
+            socket.write(Buffer.from([0x05, 0x00]));
+          } else if (stage === 1) {
+            stage = 2;
+            capturedAtyp = chunk[3];
+            if (capturedAtyp === 0x04) {
+              capturedAddrBytes = Buffer.from(chunk.subarray(4, 20));
+              capturedPort = chunk.readUInt16BE(20);
+            }
+            socket.write(Buffer.from([0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0]));
+          } else {
+            socket.write(Buffer.from(`V6:${chunk.toString('utf8')}`));
+          }
+        });
+      });
+      servers.push(srv);
+      srv.once('error', reject);
+      srv.listen(0, '127.0.0.1', () => {
+        const addr = srv.address();
+        if (addr && typeof addr === 'object') resolve({ port: addr.port });
+        else reject(new Error('bind failed'));
+      });
+    });
+
+    const listenPort = await findFreeLocalPort();
+    const balancer = new LocalProxyBalancer();
+    balancer.setMixedHttpBridge(true);
+    balancers.push(balancer);
+    await balancer.start(listenPort);
+    balancer.upsertBackend({ id: 's5', port: mockSocks5.port, healthy: true, latencyMs: 40 });
+
+    const reply = await new Promise<string>((resolve, reject) => {
+      const client = net.connect(listenPort, '127.0.0.1', () => {
+        client.write('CONNECT [2606:4700:4700::1111]:443 HTTP/1.1\r\nHost: [2606:4700:4700::1111]:443\r\n\r\n');
+      });
+      client.setTimeout(3000);
+      let buf = '';
+      let sentBody = false;
+      client.on('data', (chunk) => {
+        buf += chunk.toString('utf8');
+        if (!sentBody && buf.includes('200 Connection Established\r\n\r\n')) {
+          sentBody = true;
+          client.write('ping6');
+        } else if (buf.includes('V6:ping6')) {
+          client.end();
+          resolve(buf);
+        }
+      });
+      client.once('error', reject);
+      client.once('timeout', () => {
+        client.destroy();
+        reject(new Error('timeout'));
+      });
+    });
+
+    expect(capturedAtyp).toBe(0x04);
+    expect(capturedAddrBytes.toString('hex')).toBe('26064700470000000000000000001111');
+    expect(capturedPort).toBe(443);
+    expect(reply).toContain('V6:ping6');
   });
 });

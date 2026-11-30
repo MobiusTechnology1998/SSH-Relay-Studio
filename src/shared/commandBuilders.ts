@@ -660,7 +660,10 @@ export function buildProxiedAppLaunchSpec(
   const args: string[] = [];
   if (useChromiumArgs) {
     args.push(`--proxy-server=${httpProxyUrl}`);
-    args.push('--proxy-bypass-list=<-loopback>');
+    // Explicitly bypass local loopback so Electron/VS Code/Antigravity internal local services
+    // (language server, webview RPC, OAuth callback on 127.0.0.1/localhost) stay local instead
+    // of being routed to Device B. (Note: Chromium's `<-loopback>` subtracts loopback bypass!)
+    args.push('--proxy-bypass-list=localhost;127.0.0.1;[::1];<local>');
     const effectiveEngine = options?.fallbackActive ? 'openssh' : (node.engine ?? 'openssh');
     if (node.mode === 'socks5' && effectiveEngine !== 'hysteria2') {
       args.push('--disable-quic');

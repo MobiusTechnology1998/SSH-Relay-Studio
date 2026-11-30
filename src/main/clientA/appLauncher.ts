@@ -77,6 +77,16 @@ export function detectCommonDesktopApps(): DetectedDesktopApp[] {
       paths: [path.join(localAppData, 'Programs', 'Windsurf', 'Windsurf.exe')],
     },
     {
+      id: 'antigravity',
+      name: 'Antigravity',
+      category: 'editor',
+      suggestedMode: 'auto',
+      paths: [
+        path.join(localAppData, 'Programs', 'Antigravity', 'Antigravity.exe'),
+        path.join(programFiles, 'Antigravity', 'Antigravity.exe'),
+      ],
+    },
+    {
       id: 'claude',
       name: 'Claude Desktop',
       category: 'other',
@@ -221,16 +231,23 @@ export function launchProxiedApp(
     : path.dirname(resolvedExe);
   const effectiveCwd = fs.existsSync(resolvedCwd) ? resolvedCwd : undefined;
 
+  const childEnv: NodeJS.ProcessEnv = {
+    ...process.env,
+    ...spec.envPatch,
+  };
+  // Prevent parent Electron runtime flags from leaking into spawned Electron apps (e.g. Antigravity, Cursor, VS Code)
+  delete childEnv.ELECTRON_RUN_AS_NODE;
+  delete childEnv.ELECTRON_NO_ASAR;
+  delete childEnv.ELECTRON_ENABLE_LOGGING;
+  delete childEnv.ELECTRON_ENABLE_STACK_DUMPING;
+
   try {
     const child = spawn(resolvedExe, spec.args, {
       detached: true,
       stdio: 'ignore',
       windowsHide: false,
       cwd: effectiveCwd,
-      env: {
-        ...process.env,
-        ...spec.envPatch,
-      },
+      env: childEnv,
     });
     child.unref();
 

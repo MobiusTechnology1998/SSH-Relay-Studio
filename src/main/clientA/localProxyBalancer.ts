@@ -84,6 +84,51 @@ function parseHostPort(authority: string, defaultPort: number): { host: string; 
   return { host: trimmed, port: defaultPort };
 }
 
+function parseIpv6ToBytes(ip: string): Buffer | null {
+  const zoneIdx = ip.indexOf('%');
+  const clean = zoneIdx === -1 ? ip : ip.slice(0, zoneIdx);
+  const parts = clean.split('::');
+  if (parts.length > 2) return null;
+
+  const parseSegmentList = (raw: string): number[] | null => {
+    if (!raw) return [];
+    const tokens = raw.split(':');
+    const out: number[] = [];
+    for (let i = 0; i < tokens.length; i += 1) {
+      const tok = tokens[i];
+      if (tok.includes('.')) {
+        if (i !== tokens.length - 1 || net.isIP(tok) !== 4) return null;
+        const octets = tok.split('.').map((n) => Number.parseInt(n, 10));
+        out.push((octets[0] << 8) | octets[1], (octets[2] << 8) | octets[3]);
+      } else {
+        if (!/^[0-9a-fA-F]{1,4}$/.test(tok)) return null;
+        out.push(Number.parseInt(tok, 16));
+      }
+    }
+    return out;
+  };
+
+  const head = parseSegmentList(parts[0]);
+  const tail = parts.length === 2 ? parseSegmentList(parts[1]) : [];
+  if (!head || !tail) return null;
+
+  let words: number[];
+  if (parts.length === 2) {
+    const missing = 8 - head.length - tail.length;
+    if (missing < 1) return null;
+    words = [...head, ...new Array<number>(missing).fill(0), ...tail];
+  } else {
+    if (head.length !== 8) return null;
+    words = head;
+  }
+
+  const buf = Buffer.alloc(16);
+  for (let i = 0; i < 8; i += 1) {
+    buf.writeUInt16BE(words[i], i * 2);
+  }
+  return buf;
+}
+
 function buildSocks5ConnectPacket(host: string, port: number): Buffer {
   const ipVer = net.isIP(host);
   if (ipVer === 4) {
@@ -100,6 +145,20 @@ function buildSocks5ConnectPacket(host: string, port: number): Buffer {
       (port >> 8) & 0xff,
       port & 0xff,
     ]);
+  }
+  if (ipVer === 6) {
+    const ipv6Bytes = parseIpv6ToBytes(host);
+    if (ipv6Bytes) {
+      const out = Buffer.alloc(4 + 16 + 2);
+      out[0] = 0x05;
+      out[1] = 0x01;
+      out[2] = 0x00;
+      out[3] = 0x04; // ATYP = IPv6
+      ipv6Bytes.copy(out, 4);
+      out[20] = (port >> 8) & 0xff;
+      out[21] = port & 0xff;
+      return out;
+    }
   }
   const hostBuf = Buffer.from(host, 'utf8');
   const len = Math.min(255, hostBuf.length);
@@ -500,9 +559,18 @@ export class LocalProxyBalancer {
       targetHost = parsedHost.host;
       targetPort = parsedHost.port;
 
+      const hasUpgrade = lines.slice(1).some((l) => /^upgrade\s*:/i.test(l));
       const filteredHeaders = lines
         .slice(1)
-        .filter((l) => !/^proxy-connection\s*:/i.test(l) && !/^proxy-authorization\s*:/i.test(l));
+        .filter(
+          (l) =>
+            !/^proxy-connection\s*:/i.test(l) &&
+            !/^proxy-authorization\s*:/i.test(l) &&
+            (hasUpgrade || !/^connection\s*:/i.test(l))
+        );
+      if (!hasUpgrade) {
+        filteredHeaders.push('Connection: close');
+      }
       rewrittenHeaderBuf = Buffer.from(
         [`${method} ${originPath} ${httpVersion}`, ...filteredHeaders, '', ''].join('\r\n'),
         'latin1'

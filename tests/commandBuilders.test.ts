@@ -371,18 +371,24 @@ describe('commandBuilders', () => {
     expect(electronSpec.envPatch.HTTP_PROXY).toBe('http://127.0.0.1:1080');
     expect(electronSpec.envPatch.ALL_PROXY).toBe('socks5h://127.0.0.1:1080');
     expect(electronSpec.args).toContain('--proxy-server=http://127.0.0.1:1080');
+    expect(electronSpec.args).toContain('--proxy-bypass-list=localhost;127.0.0.1;[::1];<local>');
+    expect(electronSpec.args).not.toContain('--proxy-bypass-list=<-loopback>');
     expect(electronSpec.args).toContain('--user-data-dir=C:\\Profiles\\cursor');
     expect(electronSpec.args).toContain('--new-window');
     expect(electronSpec.args).not.toContain('--disable-quic');
 
-    const sshElectronSpec = buildProxiedAppLaunchSpec(
+    const antigravitySpec = buildProxiedAppLaunchSpec(
       {
-        exePath: 'C:\\Users\\a\\Programs\\cursor\\Cursor.exe',
+        exePath: 'C:\\Users\\a\\AppData\\Local\\Programs\\Antigravity\\Antigravity.exe',
         launchMode: 'auto',
       },
       BASE_NODE
     );
-    expect(sshElectronSpec.args).toContain('--disable-quic');
+    expect(antigravitySpec.effectiveMode).toBe('chromiumArgs');
+    expect(antigravitySpec.args).toContain('--proxy-server=http://127.0.0.1:1080');
+    expect(antigravitySpec.args).toContain('--proxy-bypass-list=localhost;127.0.0.1;[::1];<local>');
+    expect(antigravitySpec.args).not.toContain('--proxy-bypass-list=<-loopback>');
+    expect(antigravitySpec.args).toContain('--disable-quic');
 
     const terminalSpec = buildProxiedAppLaunchSpec(
       {
