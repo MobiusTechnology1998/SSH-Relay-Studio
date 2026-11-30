@@ -14,6 +14,8 @@ import type {
   KeyPairInfo,
   LogEntry,
   NodeProfile,
+  ProcessTunPrefs,
+  ProcessTunStatus,
   ProxiedAppProfile,
   QuicServerConfigInput,
   QuicServerStatus,
@@ -52,6 +54,17 @@ export interface RelayApi {
   killOrphanSsh: () => Promise<ActionResult>;
   onTunnelStatus: (cb: (status: TunnelStatus) => void) => () => void;
 
+  // Client A: Per-Process Split-TUN (sing-box)
+  getProcessTunStatus: () => Promise<ProcessTunStatus>;
+  startProcessTun: (nodeId?: string) => Promise<ActionResult<ProcessTunStatus>>;
+  stopProcessTun: () => Promise<ActionResult<ProcessTunStatus>>;
+  reloadProcessTun: (nodeId?: string) => Promise<ActionResult<ProcessTunStatus>>;
+  previewProcessTunConfig: (
+    node: Pick<NodeProfile, 'mode' | 'localPort' | 'engine'>,
+    prefs?: ProcessTunPrefs
+  ) => Promise<ActionResult<string>>;
+  onProcessTunStatus: (cb: (status: ProcessTunStatus) => void) => () => void;
+
   // Client A: Keys, Host Trust & Security
   getKeyPairInfo: (customPath?: string) => Promise<KeyPairInfo>;
   generateKeyPair: (forceOverwrite?: boolean) => Promise<ActionResult<KeyPairInfo>>;
@@ -82,6 +95,8 @@ export interface RelayApi {
   setAutoStart: (enabled: boolean) => Promise<ActionResult>;
   downloadHysteriaBinary: (scope: 'clientA' | 'serverB', customUrl?: string) => Promise<ActionResult<BinaryStatusInfo>>;
   importHysteriaBinary: (scope: 'clientA' | 'serverB', filePath: string) => Promise<ActionResult<BinaryStatusInfo>>;
+  downloadSingBoxBinary: (customUrl?: string) => Promise<ActionResult<BinaryStatusInfo>>;
+  importSingBoxBinary: (filePath: string) => Promise<ActionResult<BinaryStatusInfo>>;
 
   // Server B: Overview, Service, Config, Keys, Firewall, Stability & QUIC
   getServerOverview: (forceRefresh?: boolean) => Promise<ServerOverview>;
@@ -136,6 +151,18 @@ const api: RelayApi = {
     return () => ipcRenderer.removeListener('clientA:tunnelStatus', handler);
   },
 
+  getProcessTunStatus: () => ipcRenderer.invoke('clientA:getProcessTunStatus'),
+  startProcessTun: (nodeId) => ipcRenderer.invoke('clientA:startProcessTun', nodeId),
+  stopProcessTun: () => ipcRenderer.invoke('clientA:stopProcessTun'),
+  reloadProcessTun: (nodeId) => ipcRenderer.invoke('clientA:reloadProcessTun', nodeId),
+  previewProcessTunConfig: (node, prefs) =>
+    ipcRenderer.invoke('clientA:previewProcessTunConfig', node, prefs),
+  onProcessTunStatus: (cb) => {
+    const handler = (_event: Electron.IpcRendererEvent, status: ProcessTunStatus) => cb(status);
+    ipcRenderer.on('clientA:processTunStatus', handler);
+    return () => ipcRenderer.removeListener('clientA:processTunStatus', handler);
+  },
+
   getKeyPairInfo: (customPath) => ipcRenderer.invoke('clientA:getKeyPairInfo', customPath),
   generateKeyPair: (forceOverwrite) => ipcRenderer.invoke('clientA:generateKeyPair', forceOverwrite),
   isHostKeyTrusted: (host, port) => ipcRenderer.invoke('clientA:isHostKeyTrusted', host, port),
@@ -155,6 +182,8 @@ const api: RelayApi = {
     ipcRenderer.invoke('engine:downloadHysteria', scope, customUrl),
   importHysteriaBinary: (scope, filePath) =>
     ipcRenderer.invoke('engine:importHysteria', scope, filePath),
+  downloadSingBoxBinary: (customUrl) => ipcRenderer.invoke('engine:downloadSingBox', customUrl),
+  importSingBoxBinary: (filePath) => ipcRenderer.invoke('engine:importSingBox', filePath),
 
   getServerOverview: (forceRefresh = false) =>
     ipcRenderer.invoke('serverB:getOverview', forceRefresh),

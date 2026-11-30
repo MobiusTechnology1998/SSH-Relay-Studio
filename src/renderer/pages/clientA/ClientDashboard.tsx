@@ -11,6 +11,7 @@ import type {
   EnvironmentInfo,
   KeyPairInfo,
   NodeProfile,
+  ProcessTunStatus,
   ProxiedAppProfile,
   TunnelStatus,
 } from '../../../shared/types';
@@ -30,6 +31,7 @@ interface ClientDashboardProps {
   envInfo: EnvironmentInfo | null;
   settings: AppSettings;
   tunnelStatus: TunnelStatus;
+  processTunStatus: ProcessTunStatus;
   activeNode: NodeProfile | null;
   onUpdateSettings: (patch: Partial<AppSettings>) => Promise<void>;
   onRefreshEnv: () => Promise<void>;
@@ -68,6 +70,7 @@ export const ClientDashboard: React.FC<ClientDashboardProps> = ({
   envInfo,
   settings,
   tunnelStatus,
+  processTunStatus,
   activeNode,
   onUpdateSettings,
   onRefreshEnv,
@@ -75,6 +78,7 @@ export const ClientDashboard: React.FC<ClientDashboardProps> = ({
   onNavigate,
 }) => {
   const [busy, setBusy] = useState(false);
+  const [tunBusy, setTunBusy] = useState(false);
   const [quicInstallBusy, setQuicInstallBusy] = useState(false);
   const [keyInfo, setKeyInfo] = useState<KeyPairInfo | null>(null);
   const [pairingInput, setPairingInput] = useState('');
@@ -192,6 +196,30 @@ export const ClientDashboard: React.FC<ClientDashboardProps> = ({
     }
     const res = await window.relayApi.launchProxiedApp(item, activeNode);
     onNotify(res.ok ? 'success' : 'error', res.message);
+  };
+
+  const handleQuickToggleTun = async () => {
+    const active = processTunStatus.state === 'running' || processTunStatus.state === 'starting';
+    if (!active && (!envInfo?.singBoxClient?.installed || (envInfo?.isWindows && !envInfo.isAdmin))) {
+      onNavigate('processTun');
+      return;
+    }
+    setTunBusy(true);
+    try {
+      if (active) {
+        const res = await window.relayApi.stopProcessTun();
+        onNotify(res.ok ? 'info' : 'error', res.message);
+      } else {
+        if (!activeNode) {
+          onNotify('warn', '请先选择并连接中转节点');
+          return;
+        }
+        const res = await window.relayApi.startProcessTun(activeNode.id);
+        onNotify(res.ok ? 'success' : 'error', res.message);
+      }
+    } finally {
+      setTunBusy(false);
+    }
   };
 
   const handleKillOrphans = async () => {
@@ -595,6 +623,61 @@ export const ClientDashboard: React.FC<ClientDashboardProps> = ({
                     )
                   ? ' (禁 HTTP/3)'
                   : ''}
+              </div>
+            </div>
+          </div>
+
+          {/* Quick Per-Process Split-TUN (sing-box) Strip */}
+          <div className="card stack-sm" style={{ padding: '14px 18px' }}>
+            <div className="row-between" style={{ flexWrap: 'wrap', gap: 8 }}>
+              <div className="row-wrap" style={{ gap: 8 }}>
+                <IconShield size={16} />
+                <strong style={{ fontSize: 13.8 }}>进程级透明代理（sing-box 分应用 TUN）</strong>
+                <StatusBadge
+                  variant={
+                    processTunStatus.state === 'running'
+                      ? 'success'
+                      : processTunStatus.state === 'starting'
+                      ? 'warn'
+                      : processTunStatus.state === 'error'
+                      ? 'danger'
+                      : 'neutral'
+                  }
+                  label={
+                    processTunStatus.state === 'running'
+                      ? `运行中 · ${processTunStatus.activeRuleCount} 条规则`
+                      : processTunStatus.state === 'starting'
+                      ? '启动中'
+                      : processTunStatus.state === 'error'
+                      ? '异常'
+                      : '未开启'
+                  }
+                />
+                <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+                  免系统代理，仅接管已勾选程序及全部子进程（如 Antigravity / gdrive），其余软件全直连
+                </span>
+              </div>
+              <div className="row-wrap" style={{ gap: 6 }}>
+                <button
+                  className={`btn btn-sm ${
+                    processTunStatus.state === 'running' || processTunStatus.state === 'starting'
+                      ? 'btn-danger'
+                      : 'btn-primary'
+                  }`}
+                  onClick={handleQuickToggleTun}
+                  disabled={tunBusy || (tunnelStatus.state !== 'connected' && processTunStatus.state === 'stopped')}
+                >
+                  {tunBusy
+                    ? '处理中...'
+                    : processTunStatus.state === 'running' || processTunStatus.state === 'starting'
+                    ? '停止透明代理'
+                    : !envInfo?.singBoxClient?.installed || (envInfo?.isWindows && !envInfo.isAdmin)
+                    ? '去配置开启'
+                    : '一键开启'}
+                </button>
+                <button className="btn btn-sm" onClick={() => onNavigate('processTun')}>
+                  管理规则与指引
+                </button>
               </div>
             </div>
           </div>

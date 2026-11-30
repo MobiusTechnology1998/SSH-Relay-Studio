@@ -1,6 +1,7 @@
 import { app } from 'electron';
 import fs from 'fs';
 import path from 'path';
+import { getDefaultProcessTunPrefs } from '../shared/singBoxConfig';
 import type { AppSettings, NodeProfile } from '../shared/types';
 
 export function getDefaultSettings(): AppSettings {
@@ -20,6 +21,7 @@ export function getDefaultSettings(): AppSettings {
       startUrl: 'https://ipinfo.io',
     },
     proxiedApps: [],
+    processTun: getDefaultProcessTunPrefs(),
     serverPrefs: {
       targetPort: 53622,
       useAdminAuthorizedKeys: true,
@@ -42,12 +44,21 @@ class SettingsStore {
       if (fs.existsSync(this.filePath)) {
         const raw = fs.readFileSync(this.filePath, 'utf8');
         const parsed = JSON.parse(raw) as Partial<AppSettings>;
+        const parsedTun = parsed.processTun;
         this.cache = {
           ...defaults,
           ...parsed,
           browser: {
             ...defaults.browser,
             ...(parsed.browser ?? {}),
+          },
+          processTun: {
+            ...defaults.processTun,
+            ...(parsedTun ?? {}),
+            rules:
+              parsedTun && Array.isArray(parsedTun.rules)
+                ? parsedTun.rules
+                : defaults.processTun.rules,
           },
           serverPrefs: {
             ...defaults.serverPrefs,
@@ -82,6 +93,13 @@ class SettingsStore {
       ...current,
       ...patch,
       browser: patch.browser ? { ...current.browser, ...patch.browser } : current.browser,
+      processTun: patch.processTun
+        ? {
+            ...current.processTun,
+            ...patch.processTun,
+            rules: patch.processTun.rules ?? current.processTun.rules,
+          }
+        : current.processTun,
       serverPrefs: patch.serverPrefs
         ? { ...current.serverPrefs, ...patch.serverPrefs }
         : current.serverPrefs,

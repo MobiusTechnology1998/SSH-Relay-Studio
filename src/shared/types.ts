@@ -69,6 +69,48 @@ export interface DetectedDesktopApp {
   suggestedMode: ProxiedAppLaunchMode;
 }
 
+export interface ProcessTunRule {
+  id: string;
+  name: string;
+  enabled: boolean;
+  /** Executable basenames to intercept, e.g. ["Antigravity.exe", "gdrive.exe"] */
+  processNames: string[];
+  /** Folder paths whose executables (and child processes) will be intercepted */
+  directoryPaths: string[];
+  /** Optional advanced Go RE2 regex patterns matched against full process path */
+  pathRegexes: string[];
+  description?: string;
+  presetId?: string;
+}
+
+export type ProcessTunDnsStrategy = 'prefer_ipv4' | 'ipv4_only' | 'prefer_ipv6';
+
+export interface ProcessTunPrefs {
+  rules: ProcessTunRule[];
+  dnsStrategy: ProcessTunDnsStrategy;
+  blockQuicOnSsh: boolean;
+  remoteDnsServer: string;
+  customSingBoxPath?: string;
+}
+
+export type ProcessTunState = 'stopped' | 'starting' | 'running' | 'error';
+
+export interface ProcessTunStatus {
+  state: ProcessTunState;
+  pid: number | null;
+  startedAt: number | null;
+  interfaceName: string;
+  targetLocalPort: number | null;
+  targetMode: TunnelMode | null;
+  targetEngine: TunnelEngineType | null;
+  activeRuleCount: number;
+  matchedProcessCount: number;
+  matchedPathRegexCount: number;
+  configPath: string | null;
+  lastError: string | null;
+  diagnosticHint: string | null;
+}
+
 export interface AppSettings {
   role: AppRole;
   nodes: NodeProfile[];
@@ -80,6 +122,7 @@ export interface AppSettings {
   customHysteriaPath?: string; // Optional path to hysteria.exe binary
   browser: BrowserPrefs;
   proxiedApps: ProxiedAppProfile[];
+  processTun: ProcessTunPrefs;
   serverPrefs: {
     targetPort: number;
     useAdminAuthorizedKeys: boolean;
@@ -171,6 +214,7 @@ export interface EnvironmentInfo {
   sshClientPath: string;
   sshClientVersion: OpenSshVersionInfo;
   hysteriaClient: BinaryStatusInfo;
+  singBoxClient: BinaryStatusInfo;
 }
 
 export interface KeyPairInfo {

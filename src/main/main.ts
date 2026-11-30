@@ -20,6 +20,7 @@ import type {
   BrowserPrefs,
   EnvironmentInfo,
   NodeProfile,
+  ProcessTunPrefs,
   ProxiedAppProfile,
   QuicServerConfigInput,
   ServerOverview,
@@ -37,12 +38,16 @@ import {
   scanHostKeys,
   trustHostKeys,
 } from './clientA/keyManager';
+import { processTunManager } from './clientA/processTunManager';
 import { tunnelManager } from './clientA/tunnelManager';
 import { logger } from './logger';
 import {
   downloadHysteriaBinary,
+  downloadSingBoxBinary,
   importLocalHysteriaBinary,
+  importLocalSingBoxBinary,
   inspectHysteriaBinary,
+  inspectSingBoxBinary,
 } from './platform/binaryMgr';
 import { checkIsAdmin, relaunchAsAdmin } from './platform/privilege';
 import {
@@ -157,6 +162,9 @@ function updateTrayUI(): void {
   ];
 
   if (settings.role !== 'serverB') {
+    const tunStatus = processTunManager.getStatus();
+    const tunActive = tunStatus.state === 'running' || tunStatus.state === 'starting';
+
     menuTemplate.push(
       {
         label: `状态: ${stateLabelMap[status.state]}`,
@@ -167,9 +175,29 @@ function updateTrayUI(): void {
         enabled: Boolean(activeNode) || isRunning,
         click: async () => {
           if (isRunning) {
+            if (processTunManager.isRunning()) {
+              await processTunManager.stop();
+            }
             await tunnelManager.stop();
           } else if (activeNode) {
             await tunnelManager.start(activeNode);
+          }
+        },
+      },
+      {
+        label: tunActive
+          ? `停止进程级透明代理 (${tunStatus.activeRuleCount} 条规则)`
+          : '开启进程级透明代理 (sing-box)',
+        enabled: tunActive || Boolean(activeNode),
+        click: async () => {
+          if (tunActive) {
+            await processTunManager.stop();
+          } else if (activeNode) {
+            await processTunManager.start(
+              activeNode,
+              settings.processTun,
+              tunnelManager.getStatus().fallbackActive
+            );
           }
         },
       },
@@ -208,6 +236,7 @@ function updateTrayUI(): void {
     label: '彻底退出（停止隧道）',
     click: async () => {
       isQuitting = true;
+      await processTunManager.stop(true);
       await tunnelManager.stop(true);
       app.quit();
     },
@@ -286,10 +315,11 @@ function registerIpcHandlers(): void {
     setCustomOpenSshDir(settings.customOpenSshDir);
     tunnelManager.setCustomHysteriaPath(settings.customHysteriaPath);
 
-    const [isAdmin, sshClientVersion, hysteriaClient] = await Promise.all([
+    const [isAdmin, sshClientVersion, hysteriaClient, singBoxClient] = await Promise.all([
       checkIsAdmin(),
       detectOpenSshVersion('ssh'),
       inspectHysteriaBinary('clientA', settings.customHysteriaPath),
+      inspectSingBoxBinary(settings.processTun.customSingBoxPath),
     ]);
     const sshPath = resolveOpenSshBinary('ssh');
     const sshClientAvailable = IS_WINDOWS ? fs.existsSync(sshPath) || sshPath === 'ssh.exe' : true;
@@ -305,6 +335,7 @@ function registerIpcHandlers(): void {
       sshClientPath: sshPath,
       sshClientVersion,
       hysteriaClient,
+      singBoxClient,
     };
   });
 
@@ -390,10 +421,66 @@ function registerIpcHandlers(): void {
     return tunnelManager.start(targetNode);
   });
 
-  ipcMain.handle('clientA:stopTunnel', () => tunnelManager.stop());
+  ipcMain.handle('clientA:stopTunnel', async () => {
+    if (processTunManager.isRunning()) {
+      await processTunManager.stop();
+    }
+    return tunnelManager.stop();
+  });
   ipcMain.handle('clientA:reconnectTunnel', () => tunnelManager.reconnectNow());
   ipcMain.handle('clientA:rotatePool', () => tunnelManager.rotateAllGracefully());
   ipcMain.handle('clientA:killOrphanSsh', () => tunnelManager.killOrphanSshProcesses());
+
+  // ===== Client A: Per-Process Split-TUN (sing-box) =====
+  ipcMain.handle('clientA:getProcessTunStatus', () => processTunManager.getStatus());
+
+  ipcMain.handle('clientA:startProcessTun', async (_e, nodeId?: string) => {
+    const settings = settingsStore.load();
+    const targetNode = nodeId
+      ? settings.nodes.find((n) => n.id === nodeId)
+      : settingsStore.getActiveNode();
+    if (!targetNode) {
+      return { ok: false, message: '请先添加一个中转节点（设备 B）并连接主隧道' };
+    }
+    return processTunManager.start(
+      targetNode,
+      settings.processTun,
+      tunnelManager.getStatus().fallbackActive
+    );
+  });
+
+  ipcMain.handle('clientA:stopProcessTun', () => processTunManager.stop());
+
+  ipcMain.handle('clientA:reloadProcessTun', async (_e, nodeId?: string) => {
+    const settings = settingsStore.load();
+    const targetNode = nodeId
+      ? settings.nodes.find((n) => n.id === nodeId)
+      : settingsStore.getActiveNode();
+    if (!targetNode) {
+      return { ok: false, message: '未找到可用的中转节点' };
+    }
+    return processTunManager.reload(
+      targetNode,
+      settings.processTun,
+      tunnelManager.getStatus().fallbackActive
+    );
+  });
+
+  ipcMain.handle(
+    'clientA:previewProcessTunConfig',
+    (
+      _e,
+      node: Pick<NodeProfile, 'mode' | 'localPort' | 'engine'>,
+      prefs?: ProcessTunPrefs
+    ) => {
+      const effectivePrefs = prefs ?? settingsStore.load().processTun;
+      return processTunManager.previewConfig(
+        node,
+        effectivePrefs,
+        tunnelManager.getStatus().fallbackActive
+      );
+    }
+  );
 
   // ===== Client A: Keys & Security =====
   ipcMain.handle('clientA:getKeyPairInfo', (_e, customPath?: string) => getKeyPairInfo(customPath));
@@ -446,6 +533,12 @@ function registerIpcHandlers(): void {
     'engine:importHysteria',
     (_e, scope: 'clientA' | 'serverB', filePath: string) =>
       importLocalHysteriaBinary(scope, filePath)
+  );
+  ipcMain.handle('engine:downloadSingBox', (_e, customUrl?: string) =>
+    downloadSingBoxBinary(customUrl)
+  );
+  ipcMain.handle('engine:importSingBox', (_e, filePath: string) =>
+    importLocalSingBoxBinary(filePath)
   );
 
   // ===== Server B =====
@@ -590,6 +683,34 @@ if (!gotLock) {
       if (mainWindow && !mainWindow.isDestroyed()) {
         mainWindow.webContents.send('clientA:tunnelStatus', status);
       }
+      // Keep running per-process TUN synchronized if tunnel port/mode/engine changes
+      if (status.state === 'connected' && processTunManager.getStatus().state === 'running') {
+        const tunSt = processTunManager.getStatus();
+        const effectiveEngine = status.fallbackActive ? 'openssh' : status.activeEngine;
+        if (
+          tunSt.targetLocalPort !== status.localPort ||
+          tunSt.targetMode !== status.mode ||
+          tunSt.targetEngine !== effectiveEngine
+        ) {
+          const currentSettings = settingsStore.load();
+          void processTunManager.reload(
+            {
+              mode: status.mode,
+              localPort: status.localPort,
+              engine: status.activeEngine,
+            },
+            currentSettings.processTun,
+            status.fallbackActive
+          );
+        }
+      }
+    });
+
+    processTunManager.subscribe((tunStatus) => {
+      updateTrayUI();
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('clientA:processTunStatus', tunStatus);
+      }
     });
 
     logger.subscribe((entry) => {
@@ -612,6 +733,7 @@ if (!gotLock) {
 
   app.on('before-quit', async () => {
     isQuitting = true;
+    await processTunManager.stop(true);
     await tunnelManager.stop(true);
   });
 

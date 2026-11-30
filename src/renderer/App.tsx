@@ -4,6 +4,7 @@ import type {
   AppSettings,
   EnvironmentInfo,
   LogEntry,
+  ProcessTunStatus,
   ServerOverview,
   TunnelStatus,
 } from '../shared/types';
@@ -22,6 +23,7 @@ import { StatusBadge } from './components/StatusBadge';
 import { ClientDashboard } from './pages/clientA/ClientDashboard';
 import { ClientKeysPairing } from './pages/clientA/ClientKeysPairing';
 import { ClientNodes } from './pages/clientA/ClientNodes';
+import { ClientProcessTun } from './pages/clientA/ClientProcessTun';
 import { ClientTools } from './pages/clientA/ClientTools';
 import { ServerDashboard } from './pages/serverB/ServerDashboard';
 import { ServerHardening } from './pages/serverB/ServerHardening';
@@ -59,10 +61,29 @@ const DEFAULT_TUNNEL_STATUS: TunnelStatus = {
   diagnosticHint: null,
 };
 
+const DEFAULT_PROCESS_TUN_STATUS: ProcessTunStatus = {
+  state: 'stopped',
+  pid: null,
+  startedAt: null,
+  interfaceName: 'ssh-relay-tun',
+  targetLocalPort: null,
+  targetMode: null,
+  targetEngine: null,
+  activeRuleCount: 0,
+  matchedProcessCount: 0,
+  matchedPathRegexCount: 0,
+  configPath: null,
+  lastError: null,
+  diagnosticHint: null,
+};
+
 export const App: React.FC = () => {
   const [envInfo, setEnvInfo] = useState<EnvironmentInfo | null>(null);
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [tunnelStatus, setTunnelStatus] = useState<TunnelStatus>(DEFAULT_TUNNEL_STATUS);
+  const [processTunStatus, setProcessTunStatus] = useState<ProcessTunStatus>(
+    DEFAULT_PROCESS_TUN_STATUS
+  );
   const [serverOverview, setServerOverview] = useState<ServerOverview | null>(null);
   const [serverLoading, setServerLoading] = useState(false);
   const [logs, setLogs] = useState<LogEntry[]>([]);
@@ -98,18 +119,21 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     let unsubTunnel = () => {};
+    let unsubProcessTun = () => {};
     let unsubLogs = () => {};
 
     async function bootstrap() {
-      const [env, loadedSettings, status, initialLogs] = await Promise.all([
+      const [env, loadedSettings, status, tunStatus, initialLogs] = await Promise.all([
         window.relayApi.getEnvInfo(),
         window.relayApi.getSettings(),
         window.relayApi.getTunnelStatus(),
+        window.relayApi.getProcessTunStatus(),
         window.relayApi.getLogs(),
       ]);
       setEnvInfo(env);
       setSettings(loadedSettings);
       setTunnelStatus(status);
+      setProcessTunStatus(tunStatus);
       setLogs(initialLogs);
 
       if (loadedSettings.role === 'serverB') {
@@ -120,6 +144,7 @@ export const App: React.FC = () => {
       }
 
       unsubTunnel = window.relayApi.onTunnelStatus((next) => setTunnelStatus(next));
+      unsubProcessTun = window.relayApi.onProcessTunStatus((next) => setProcessTunStatus(next));
       unsubLogs = window.relayApi.onLogEntry((entry) =>
         setLogs((prev) => [...prev.slice(-399), entry])
       );
@@ -128,6 +153,7 @@ export const App: React.FC = () => {
     bootstrap();
     return () => {
       unsubTunnel();
+      unsubProcessTun();
       unsubLogs();
     };
   }, [refreshServerOverview]);
@@ -179,6 +205,7 @@ export const App: React.FC = () => {
 
   const clientNav = [
     { id: 'dashboard', label: '隧道控制台', icon: <IconPower size={17} /> },
+    { id: 'processTun', label: '进程级代理', icon: <IconShield size={17} /> },
     { id: 'nodes', label: '中转节点管理', icon: <IconNodes size={17} /> },
     { id: 'keys', label: '密钥与免密配对', icon: <IconKey size={17} /> },
     { id: 'tools', label: '浏览器与诊断', icon: <IconActivity size={17} /> },
@@ -265,31 +292,56 @@ export const App: React.FC = () => {
             )}
           </div>
           {isClientA && (
-            <div className="env-meta-row">
-              <span>隧道</span>
-              <StatusBadge
-                variant={
-                  tunnelStatus.state === 'connected'
-                    ? 'success'
-                    : tunnelStatus.state === 'error'
-                    ? 'danger'
-                    : tunnelStatus.state === 'disconnected'
-                    ? 'neutral'
-                    : 'warn'
-                }
-                label={
-                  tunnelStatus.state === 'connected'
-                    ? `:${tunnelStatus.localPort}`
-                    : tunnelStatus.state === 'reconnecting'
-                    ? '重连中'
-                    : tunnelStatus.state === 'connecting'
-                    ? '连接中'
-                    : tunnelStatus.state === 'error'
-                    ? '异常'
-                    : '未连接'
-                }
-              />
-            </div>
+            <>
+              <div className="env-meta-row">
+                <span>隧道</span>
+                <StatusBadge
+                  variant={
+                    tunnelStatus.state === 'connected'
+                      ? 'success'
+                      : tunnelStatus.state === 'error'
+                      ? 'danger'
+                      : tunnelStatus.state === 'disconnected'
+                      ? 'neutral'
+                      : 'warn'
+                  }
+                  label={
+                    tunnelStatus.state === 'connected'
+                      ? `:${tunnelStatus.localPort}`
+                      : tunnelStatus.state === 'reconnecting'
+                      ? '重连中'
+                      : tunnelStatus.state === 'connecting'
+                      ? '连接中'
+                      : tunnelStatus.state === 'error'
+                      ? '异常'
+                      : '未连接'
+                  }
+                />
+              </div>
+              <div className="env-meta-row">
+                <span>透明代理</span>
+                <StatusBadge
+                  variant={
+                    processTunStatus.state === 'running'
+                      ? 'success'
+                      : processTunStatus.state === 'starting'
+                      ? 'warn'
+                      : processTunStatus.state === 'error'
+                      ? 'danger'
+                      : 'neutral'
+                  }
+                  label={
+                    processTunStatus.state === 'running'
+                      ? `${processTunStatus.activeRuleCount} 规则`
+                      : processTunStatus.state === 'starting'
+                      ? '启动中'
+                      : processTunStatus.state === 'error'
+                      ? '异常'
+                      : '未开启'
+                  }
+                />
+              </div>
+            </>
           )}
         </div>
       </aside>
@@ -323,6 +375,20 @@ export const App: React.FC = () => {
                   envInfo={envInfo}
                   settings={settings}
                   tunnelStatus={tunnelStatus}
+                  processTunStatus={processTunStatus}
+                  activeNode={activeNode}
+                  onUpdateSettings={handleUpdateSettings}
+                  onRefreshEnv={refreshEnvInfo}
+                  onNotify={notify}
+                  onNavigate={setActiveTab}
+                />
+              )}
+              {activeTab === 'processTun' && (
+                <ClientProcessTun
+                  envInfo={envInfo}
+                  settings={settings}
+                  tunnelStatus={tunnelStatus}
+                  processTunStatus={processTunStatus}
                   activeNode={activeNode}
                   onUpdateSettings={handleUpdateSettings}
                   onRefreshEnv={refreshEnvInfo}

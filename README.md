@@ -21,6 +21,7 @@
 - **QUIC (Hysteria 2) 跨国弱网引擎 + 自动容灾回退**：基于 UDP QUIC + Brutal 拥塞控制 + 原生 UDP 转发，高丢包跨国链路提速数倍；当所处网络屏蔽 UDP 时自动无缝回退至 OpenSSH 多隧道连接池。
 - **主动假死探活与休眠自愈**：端到端探活自动识别并重建假死隧道、监听系统休眠唤醒（`powerMonitor`）秒级恢复、1s 起步指数退避重连 + TCP 预检，彻底告别 `start_tunnel.vbs` 与 `stop_tunnel.bat`。
 - **双转发模式 & 独立全站代理浏览器**：支持 SOCKS5 动态隧道与本地端口转发（`ssh -L`）；OpenSSH 模式下默认禁用浏览器 QUIC（`--disable-quic`）消除 HTTP/3 超时回退延迟，Hysteria 2 模式下自动保留原生 QUIC；内置出口 IP 与目标站连通性诊断。
+- **进程级透明代理（sing-box 分应用 TUN · 彻底免系统代理）**：一键下载或离线导入开源 `sing-box` 内核，在虚拟网卡层按**进程名 + 程序目录**精准接管指定应用及其所有子进程（内置 Antigravity 含 `gdrive`/`gh`/`language_server` 预设，支持 Cursor、VS Code、Windsurf 及任意自定义 `.exe` / 整目录规则），系统其余所有软件保持 100% 直连，断开隧道或退出软件自动清理虚拟网卡与路由。
 
 ## 本地开发与 Windows 打包
 
