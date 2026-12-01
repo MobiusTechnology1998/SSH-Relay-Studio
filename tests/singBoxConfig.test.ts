@@ -71,7 +71,7 @@ describe('singBoxConfig', () => {
     ]);
   });
 
-  it('builds a valid sing-box 1.12+ split-TUN config for OpenSSH SOCKS5 mode', () => {
+  it('builds a valid sing-box 1.12+ IPv4-only split-TUN config by default for OpenSSH SOCKS5 mode', () => {
     const prefs = getDefaultProcessTunPrefs();
     const built = buildSingBoxTunConfig(
       { mode: 'socks5', localPort: 1080, engine: 'openssh' },
@@ -99,12 +99,15 @@ describe('singBoxConfig', () => {
       };
     };
 
-    // TUN inbound excludes private/loopback and uses non-strict routing
+    // TUN inbound defaults to IPv4-only to avoid synthetic ::/0 IPv6 blackhole on Windows
     expect(cfg.inbounds[0].type).toBe('tun');
+    expect(cfg.inbounds[0].address).toEqual(['172.19.0.1/30']);
+    expect(cfg.inbounds[0].mtu).toBe(1400);
     expect(cfg.inbounds[0].auto_route).toBe(true);
     expect(cfg.inbounds[0].strict_route).toBe(false);
     expect(cfg.inbounds[0].route_exclude_address).toContain('127.0.0.0/8');
     expect(cfg.inbounds[0].route_exclude_address).toContain('192.168.0.0/16');
+    expect(cfg.inbounds[0].route_exclude_address).not.toContain('::1/128');
 
     // Outbound points to local SOCKS5 relay with TCP-only in OpenSSH mode
     const relayOut = cfg.outbounds.find((o) => o.tag === 'relay-proxy');
@@ -117,7 +120,8 @@ describe('singBoxConfig', () => {
       network: 'tcp',
     });
 
-    // DNS uses local final, TCP remote DNS over relay-proxy for matched processes
+    // DNS uses local final, answers AAAA with empty NOERROR for matched apps (no IPv6 leak),
+    // and routes matched apps' queries over TCP via relay-proxy
     expect(cfg.dns.final).toBe('dns-local');
     expect(cfg.dns.servers).toContainEqual({
       type: 'tcp',
@@ -126,15 +130,29 @@ describe('singBoxConfig', () => {
       server_port: 53,
       detour: 'relay-proxy',
     });
-    expect(cfg.dns.rules.length).toBe(2);
+    expect(cfg.dns.rules.length).toBe(4);
+    expect(cfg.dns.rules[0]).toMatchObject({
+      query_type: ['AAAA'],
+      action: 'predefined',
+      rcode: 'NOERROR',
+    });
+    expect(cfg.dns.rules[1]).toMatchObject({
+      query_type: ['AAAA'],
+      action: 'predefined',
+      rcode: 'NOERROR',
+    });
+    expect(cfg.dns.rules[2]).toMatchObject({
+      action: 'route',
+      server: 'dns-remote',
+    });
 
-    // Route protects loopback, private IPs, and relay binaries; defaults to direct
+    // Route hijacks port 53 explicitly without global sniff, protects private/relay traffic, defaults to direct
     expect(cfg.route.auto_detect_interface).toBe(true);
     expect(cfg.route.final).toBe('direct');
-    expect(cfg.route.rules[0]).toEqual({ action: 'sniff' });
-    expect(cfg.route.rules[1]).toEqual({ protocol: 'dns', action: 'hijack-dns' });
-    expect(cfg.route.rules[2]).toEqual({ ip_is_private: true, action: 'route', outbound: 'direct' });
-    expect(cfg.route.rules[3]).toEqual({
+    expect(cfg.route.rules.some((r) => r.action === 'sniff')).toBe(false);
+    expect(cfg.route.rules[0]).toEqual({ port: 53, action: 'hijack-dns' });
+    expect(cfg.route.rules[1]).toEqual({ ip_is_private: true, action: 'route', outbound: 'direct' });
+    expect(cfg.route.rules[2]).toEqual({
       process_name: [...PROTECTED_RELAY_PROCESS_NAMES],
       action: 'route',
       outbound: 'direct',
@@ -144,6 +162,27 @@ describe('singBoxConfig', () => {
     expect(
       cfg.route.rules.some((r) => r.network === 'udp' && r.port === 443 && r.action === 'reject')
     ).toBe(true);
+  });
+
+  it('enables dual-stack IPv6 TUN only when dnsStrategy is explicitly set to prefer_ipv6', () => {
+    const prefs: ProcessTunPrefs = {
+      ...getDefaultProcessTunPrefs(),
+      dnsStrategy: 'prefer_ipv6',
+    };
+    const built = buildSingBoxTunConfig(
+      { mode: 'socks5', localPort: 1080, engine: 'openssh' },
+      prefs
+    );
+    const cfg = built.configObj as {
+      dns: { rules: Array<Record<string, unknown>> };
+      inbounds: Array<Record<string, unknown>>;
+    };
+
+    expect(cfg.inbounds[0].address).toEqual(['172.19.0.1/30', 'fdfe:dcba:9876::1/126']);
+    expect(cfg.inbounds[0].route_exclude_address).toContain('::1/128');
+    expect(cfg.inbounds[0].route_exclude_address).toContain('fc00::/7');
+    expect(cfg.dns.rules.some((r) => r.action === 'predefined')).toBe(false);
+    expect(cfg.dns.rules.length).toBe(2);
   });
 
   it('allows native UDP/QUIC when using Hysteria 2 engine and uses HTTP outbound in localForward mode', () => {

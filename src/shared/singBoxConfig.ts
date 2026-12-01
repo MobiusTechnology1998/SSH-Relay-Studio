@@ -7,6 +7,7 @@ import type {
 
 export const DEFAULT_PROCESS_TUN_INTERFACE = 'ssh-relay-tun';
 export const DEFAULT_REMOTE_DNS_SERVER = '1.1.1.1';
+export const DEFAULT_PROCESS_TUN_MTU = 1400;
 
 /**
  * Core relay infrastructure processes that MUST always bypass TUN (direct)
@@ -265,10 +266,16 @@ export interface BuiltSingBoxTunConfig {
  * Generates a sing-box 1.12–1.14+ JSON configuration implementing Windows per-process split-TUN:
  * - Intercepts ONLY traffic belonging to enabled `process_name` / `process_path_regex` rules
  * - All other processes on Windows fall through to `route.final = "direct"`
+ * - Defaults to IPv4-only TUN (`172.19.0.1/30`) so Windows without native IPv6 does not receive
+ *   a synthetic `::/0` route that breaks Happy Eyeballs on dual-stack sites (e.g. `wx.qq.com`)
+ *   via local TUN TCP handshake; dual-stack IPv6 TUN is opt-in via `dnsStrategy === "prefer_ipv6"`
+ * - In IPv4-only TUN mode, answers `AAAA` queries for matched processes with empty `NOERROR` so
+ *   proxied apps cannot leak over a host's physical IPv6 interface
+ * - Explicitly hijacks port 53 (UDP & TCP DNS) before `ip_is_private` without imposing global
+ *   `sniff` overhead/interference on unproxied browsers' direct traffic
  * - Private/loopback/LAN ranges are excluded from TUN at both route-table and rule layers
  * - Relay infrastructure processes (`ssh.exe`, `hysteria.exe`, `sing-box.exe`, `SSH Relay Studio.exe`)
  *   always go `direct` + `route.auto_detect_interface = true` to prevent routing loops
- * - Sniffs TLS/HTTP/QUIC so even locally-resolved/poisoned IPs carry their SNI domain over SOCKS5
  * - Resolves DNS for matched processes over TCP via `relay-proxy` (works on both OpenSSH & Hysteria 2)
  */
 export function buildSingBoxTunConfig(
@@ -295,8 +302,28 @@ export function buildSingBoxTunConfig(
   const isTcpOnlyRelay = node.mode === 'localForward' || effectiveEngine !== 'hysteria2';
   const remoteDnsServer = (prefs.remoteDnsServer || DEFAULT_REMOTE_DNS_SERVER).trim() || DEFAULT_REMOTE_DNS_SERVER;
   const dnsStrategy = prefs.dnsStrategy || 'prefer_ipv4';
+  const enableIpv6Tun = dnsStrategy === 'prefer_ipv6';
 
   const dnsRules: Array<Record<string, unknown>> = [];
+  if (!enableIpv6Tun) {
+    // Prevent proxied apps from resolving AAAA and bypassing the IPv4-only TUN via physical IPv6
+    if (matchers.processNames.length > 0) {
+      dnsRules.push({
+        query_type: ['AAAA'],
+        process_name: matchers.processNames,
+        action: 'predefined',
+        rcode: 'NOERROR',
+      });
+    }
+    if (matchers.pathRegexes.length > 0) {
+      dnsRules.push({
+        query_type: ['AAAA'],
+        process_path_regex: matchers.pathRegexes,
+        action: 'predefined',
+        rcode: 'NOERROR',
+      });
+    }
+  }
   if (matchers.processNames.length > 0) {
     dnsRules.push({
       process_name: matchers.processNames,
@@ -330,8 +357,7 @@ export function buildSingBoxTunConfig(
         };
 
   const routeRules: Array<Record<string, unknown>> = [
-    { action: 'sniff' },
-    { protocol: 'dns', action: 'hijack-dns' },
+    { port: 53, action: 'hijack-dns' },
     { ip_is_private: true, action: 'route', outbound: 'direct' },
     {
       process_name: [...PROTECTED_RELAY_PROCESS_NAMES],
@@ -376,6 +402,31 @@ export function buildSingBoxTunConfig(
     });
   }
 
+  const tunAddresses = enableIpv6Tun
+    ? ['172.19.0.1/30', 'fdfe:dcba:9876::1/126']
+    : ['172.19.0.1/30'];
+
+  const routeExcludeAddresses = enableIpv6Tun
+    ? [
+        '127.0.0.0/8',
+        '10.0.0.0/8',
+        '172.16.0.0/12',
+        '192.168.0.0/16',
+        '169.254.0.0/16',
+        '100.64.0.0/10',
+        '::1/128',
+        'fc00::/7',
+        'fe80::/10',
+      ]
+    : [
+        '127.0.0.0/8',
+        '10.0.0.0/8',
+        '172.16.0.0/12',
+        '192.168.0.0/16',
+        '169.254.0.0/16',
+        '100.64.0.0/10',
+      ];
+
   const configObj: Record<string, unknown> = {
     log: {
       level: 'info',
@@ -404,21 +455,11 @@ export function buildSingBoxTunConfig(
         type: 'tun',
         tag: 'tun-in',
         interface_name: interfaceName,
-        address: ['172.19.0.1/30', 'fdfe:dcba:9876::1/126'],
-        mtu: 1500,
+        address: tunAddresses,
+        mtu: DEFAULT_PROCESS_TUN_MTU,
         auto_route: true,
         strict_route: false,
-        route_exclude_address: [
-          '127.0.0.0/8',
-          '10.0.0.0/8',
-          '172.16.0.0/12',
-          '192.168.0.0/16',
-          '169.254.0.0/16',
-          '100.64.0.0/10',
-          '::1/128',
-          'fc00::/7',
-          'fe80::/10',
-        ],
+        route_exclude_address: routeExcludeAddresses,
         stack: 'mixed',
       },
     ],

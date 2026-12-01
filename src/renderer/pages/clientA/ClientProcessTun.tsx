@@ -882,14 +882,14 @@ export const ClientProcessTun: React.FC<ClientProcessTunProps> = ({
             </button>
           </div>
           <div style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>
-            被接管进程通过隧道内 TCP DNS（<code>{tunPrefs.remoteDnsServer || DEFAULT_REMOTE_DNS_SERVER}:53</code>）防污染解析 + TLS SNI 嗅探；其余所有进程继续使用本机直连 DNS。
+            被接管进程通过隧道内 TCP DNS（<code>{tunPrefs.remoteDnsServer || DEFAULT_REMOTE_DNS_SERVER}:53</code>）防污染解析；默认使用纯 IPv4 虚拟网卡以避免无 IPv6 环境下未代理浏览器访问双栈站点重置，其余所有进程继续本机直连。
           </div>
 
           {showAdvanced && (
             <div className="stack-sm" style={{ marginTop: 4 }}>
               <div className="grid-2">
                 <div className="field">
-                  <label className="field-label">DNS 解析策略</label>
+                  <label className="field-label">DNS 与 IPv6 虚拟网卡策略</label>
                   <select
                     className="select"
                     value={tunPrefs.dnsStrategy}
@@ -899,9 +899,9 @@ export const ClientProcessTun: React.FC<ClientProcessTunProps> = ({
                       })
                     }
                   >
-                    <option value="prefer_ipv4">优先 IPv4（推荐）</option>
-                    <option value="ipv4_only">仅 IPv4（弱网最稳）</option>
-                    <option value="prefer_ipv6">优先 IPv6</option>
+                    <option value="prefer_ipv4">优先 IPv4 · 纯 IPv4 虚拟网卡（推荐）</option>
+                    <option value="ipv4_only">仅 IPv4 · 纯 IPv4 虚拟网卡（弱网最稳）</option>
+                    <option value="prefer_ipv6">优先 IPv6 · 双栈虚拟网卡（需物理网络支持 IPv6）</option>
                   </select>
                 </div>
                 <div className="field">
