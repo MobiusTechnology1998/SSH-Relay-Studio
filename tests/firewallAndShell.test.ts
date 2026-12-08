@@ -4,7 +4,10 @@ import {
   execCmd,
   stripPowerShellClixmlProgress,
 } from '../src/main/platform/shell';
-import { buildAllowFirewallPortScript } from '../src/main/serverB/firewallMgr';
+import {
+  buildAllowFirewallPortScript,
+  buildAllowUdpFirewallPortRangeScript,
+} from '../src/main/serverB/firewallMgr';
 
 describe('PowerShell wrapper & CLIXML stderr handling', () => {
   it('suppresses progress stream and enforces UTF-8 output in PowerShell wrapper', () => {
@@ -86,5 +89,20 @@ describe('buildAllowFirewallPortScript', () => {
     expect(script).toContain("($_.Protocol -eq 'UDP' -or $_.Protocol -eq 'Any')");
     expect(script).toContain('-Protocol UDP -Action Allow -LocalPort 53622');
     expect(script).toContain('Write-Output "CREATED:Hysteria2-UDP-53622"');
+  });
+
+  it('builds idempotent UDP port range firewall script for QUIC port hopping', () => {
+    const script = buildAllowUdpFirewallPortRangeScript({
+      portTokens: ['53623-53642'],
+      ruleName: 'Hysteria2-UDP-HopRange',
+      displayName: 'SSH Relay Studio QUIC Port Hopping (UDP 53623-53642)',
+    });
+
+    expect(script).toContain("$targetPorts = @('53623-53642')");
+    expect(script).toContain(
+      "New-NetFirewallRule -Name 'Hysteria2-UDP-HopRange' -DisplayName 'SSH Relay Studio QUIC Port Hopping (UDP 53623-53642)' -Enabled True -Direction Inbound -Protocol UDP -Action Allow -LocalPort $targetPorts"
+    );
+    expect(script).toContain('Write-Output "REUSED:Hysteria2-UDP-HopRange"');
+    expect(script).toContain('Write-Output "CREATED:Hysteria2-UDP-HopRange"');
   });
 });

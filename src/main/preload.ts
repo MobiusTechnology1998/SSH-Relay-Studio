@@ -95,8 +95,14 @@ export interface RelayApi {
   setAutoStart: (enabled: boolean) => Promise<ActionResult>;
   downloadHysteriaBinary: (scope: 'clientA' | 'serverB', customUrl?: string) => Promise<ActionResult<BinaryStatusInfo>>;
   importHysteriaBinary: (scope: 'clientA' | 'serverB', filePath: string) => Promise<ActionResult<BinaryStatusInfo>>;
-  downloadSingBoxBinary: (customUrl?: string) => Promise<ActionResult<BinaryStatusInfo>>;
-  importSingBoxBinary: (filePath: string) => Promise<ActionResult<BinaryStatusInfo>>;
+  downloadSingBoxBinary: (
+    customUrl?: string,
+    scope?: 'clientA' | 'serverB'
+  ) => Promise<ActionResult<BinaryStatusInfo>>;
+  importSingBoxBinary: (
+    filePath: string,
+    scope?: 'clientA' | 'serverB'
+  ) => Promise<ActionResult<BinaryStatusInfo>>;
 
   // Server B: Overview, Service, Config, Keys, Firewall, Stability & QUIC
   getServerOverview: (forceRefresh?: boolean) => Promise<ServerOverview>;
@@ -182,8 +188,10 @@ const api: RelayApi = {
     ipcRenderer.invoke('engine:downloadHysteria', scope, customUrl),
   importHysteriaBinary: (scope, filePath) =>
     ipcRenderer.invoke('engine:importHysteria', scope, filePath),
-  downloadSingBoxBinary: (customUrl) => ipcRenderer.invoke('engine:downloadSingBox', customUrl),
-  importSingBoxBinary: (filePath) => ipcRenderer.invoke('engine:importSingBox', filePath),
+  downloadSingBoxBinary: (customUrl, scope) =>
+    ipcRenderer.invoke('engine:downloadSingBox', customUrl, scope),
+  importSingBoxBinary: (filePath, scope) =>
+    ipcRenderer.invoke('engine:importSingBox', filePath, scope),
 
   getServerOverview: (forceRefresh = false) =>
     ipcRenderer.invoke('serverB:getOverview', forceRefresh),

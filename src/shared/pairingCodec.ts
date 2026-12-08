@@ -1,3 +1,4 @@
+import { normalizeQuicPortSpec } from './hysteriaConfig';
 import type { PairingPayload, QuicPairingInfo } from './types';
 
 const TOKEN_PREFIX = 'SSHR1:';
@@ -38,12 +39,32 @@ function sanitizeQuicInfo(raw: unknown): QuicPairingInfo | undefined {
     return undefined;
   }
 
+  let portRange: string | undefined;
+  if (typeof q.portRange === 'string' && q.portRange.trim()) {
+    try {
+      const normalized = normalizeQuicPortSpec(q.portRange, udpPort);
+      if (normalized.isMultiPort) {
+        portRange = normalized.portSpec;
+      }
+    } catch {
+      // Ignore malformed portRange from untrusted input
+    }
+  }
+
+  const rawHop = Number(q.hopIntervalSec);
+  const hopIntervalSec =
+    portRange && Number.isFinite(rawHop) && rawHop >= 10 && rawHop <= 300
+      ? Math.round(rawHop)
+      : undefined;
+
   return {
     udpPort,
     authToken,
     certPinSha256,
     sni,
     obfsPassword,
+    portRange,
+    hopIntervalSec,
   };
 }
 

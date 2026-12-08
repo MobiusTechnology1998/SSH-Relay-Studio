@@ -456,10 +456,15 @@ export const App: React.FC = () => {
             setLogs([]);
           }}
           onCopyAll={async () => {
+            const pad = (n: number, len = 2) => String(n).padStart(len, '0');
+            const formatLocalTs = (ts: number) => {
+              const d = new Date(ts);
+              return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}.${pad(d.getMilliseconds(), 3)}`;
+            };
             const text = logs
               .map(
                 (l) =>
-                  `${new Date(l.timestamp).toISOString()} [${l.source}] [${l.level.toUpperCase()}] ${l.message}`
+                  `${formatLocalTs(l.timestamp)} [${l.source}] [${l.level.toUpperCase()}] ${l.message}`
               )
               .join('\n');
             await window.relayApi.copyText(text);

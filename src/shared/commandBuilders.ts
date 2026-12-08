@@ -484,6 +484,10 @@ export function upsertNodeFromPairing(
       quicCertPinSha256: payload.quic?.certPinSha256 ?? prev.quicCertPinSha256,
       quicSni: payload.quic?.sni ?? prev.quicSni ?? 'www.bing.com',
       quicObfsPassword: payload.quic ? payload.quic.obfsPassword : prev.quicObfsPassword,
+      quicPortRange: payload.quic ? payload.quic.portRange ?? '' : prev.quicPortRange,
+      quicHopIntervalSec: payload.quic
+        ? payload.quic.hopIntervalSec ?? prev.quicHopIntervalSec
+        : prev.quicHopIntervalSec,
     };
     const nextNodes = existingNodes.map((n, idx) => (idx === matchIdx ? updated : n));
     return { nodes: nextNodes, targetNode: updated, updatedExisting: true };
@@ -514,6 +518,8 @@ export function upsertNodeFromPairing(
     quicObfsPassword: payload.quic?.obfsPassword,
     quicUpMbps: DEFAULT_QUIC_UP_MBPS,
     quicDownMbps: DEFAULT_QUIC_DOWN_MBPS,
+    quicPortRange: payload.quic?.portRange ?? '',
+    quicHopIntervalSec: payload.quic?.hopIntervalSec,
   };
 
   return {

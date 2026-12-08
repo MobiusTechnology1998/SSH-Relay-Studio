@@ -201,6 +201,98 @@ export async function allowUdpFirewallPort(port: number): Promise<ActionResult> 
 }
 
 /**
+ * Builds an idempotent PowerShell script to allow an inbound UDP port range / multi-port spec
+ * (e.g. `['53623-53642']` or `['443', '53623-53642']`) for QUIC port hopping on Windows Server B.
+ */
+export function buildAllowUdpFirewallPortRangeScript(params: {
+  portTokens: string[];
+  ruleName: string;
+  displayName: string;
+}): string {
+  const { portTokens, ruleName, displayName } = params;
+  const safeTokens = portTokens.map((t) => t.trim()).filter((t) => /^\d+(?:-\d+)?$/.test(t));
+  if (safeTokens.length === 0) {
+    throw new Error('UDP 防火墙端口范围不能为空');
+  }
+  const psPortArray = `@(${safeTokens.map((t) => `'${t}'`).join(', ')})`;
+  const expectedKey = safeTokens.join(',');
+
+  return `
+    $ErrorActionPreference = 'Stop'
+    $targetPorts = ${psPortArray}
+    $existing = Get-NetFirewallRule -Name '${ruleName}' -ErrorAction SilentlyContinue
+    if ($null -ne $existing) {
+      $pf = $existing | Get-NetFirewallPortFilter -ErrorAction SilentlyContinue
+      $currentKey = if ($pf -and $pf.LocalPort) { (($pf.LocalPort) -join ',') } else { '' }
+      if ($existing.Direction.ToString() -eq 'Inbound' -and $existing.Action.ToString() -eq 'Allow' -and $pf.Protocol -eq 'UDP' -and $currentKey -eq '${expectedKey}') {
+        if ($existing.Enabled.ToString() -eq 'True') {
+          Write-Output "REUSED:${ruleName}"
+          exit 0
+        } else {
+          Enable-NetFirewallRule -Name '${ruleName}'
+          Write-Output "ENABLED:${ruleName}"
+          exit 0
+        }
+      }
+      Remove-NetFirewallRule -Name '${ruleName}' -ErrorAction SilentlyContinue
+    }
+    New-NetFirewallRule -Name '${ruleName}' -DisplayName '${displayName}' -Enabled True -Direction Inbound -Protocol UDP -Action Allow -LocalPort $targetPorts | Out-Null
+    Write-Output "CREATED:${ruleName}"
+  `;
+}
+
+export async function allowUdpFirewallPortRange(
+  portTokens: string[]
+): Promise<ActionResult> {
+  if (!IS_WINDOWS) {
+    return { ok: false, message: '仅支持在 Windows 设备 B 上配置系统防火墙' };
+  }
+  const safeTokens = portTokens.map((t) => t.trim()).filter((t) => /^\d+(?:-\d+)?$/.test(t));
+  if (safeTokens.length === 0) {
+    return { ok: false, message: '无效 UDP 端口范围' };
+  }
+
+  const label = safeTokens.join(',');
+  const ruleName = 'Hysteria2-UDP-HopRange';
+  const displayName = `SSH Relay Studio QUIC Port Hopping (UDP ${label})`;
+
+  const psScript = buildAllowUdpFirewallPortRangeScript({
+    portTokens: safeTokens,
+    ruleName,
+    displayName,
+  });
+
+  const res = await runPowerShell(psScript, 30000);
+  if (res.code !== 0) {
+    const msg = `放行防火墙 UDP 端口区间 ${label} 失败: ${res.stderr.trim() || res.stdout.trim()}`;
+    logger.error('serverB', msg);
+    return { ok: false, message: msg };
+  }
+
+  const out = res.stdout.trim();
+  if (out.startsWith('REUSED:')) {
+    logger.info('serverB', `防火墙 UDP 端口跳跃区间 ${label} 已有生效放行规则 (${ruleName})，跳过重复创建`);
+    return {
+      ok: true,
+      message: `UDP ${label} 已有生效放行规则 (${ruleName})`,
+    };
+  }
+  if (out.startsWith('ENABLED:')) {
+    logger.success('serverB', `已重新启用防火墙 UDP 端口跳跃规则 ${ruleName} (UDP ${label})`);
+    return {
+      ok: true,
+      message: `已启用防火墙规则 ${ruleName} (UDP ${label})`,
+    };
+  }
+
+  logger.success('serverB', `已放行 Windows 防火墙 UDP 端口跳跃区间 ${label}（规则名: ${ruleName}）`);
+  return {
+    ok: true,
+    message: `已放行 Windows 防火墙 UDP ${label}（规则名: ${ruleName}）`,
+  };
+}
+
+/**
  * Precisely disables ONLY the old port 22 OpenSSH firewall rule(s) without ever touching
  * custom high-port rules such as SSH-Port-53622 (per ssh.md section 4.1 step 5).
  */

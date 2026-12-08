@@ -13,6 +13,7 @@ import {
   diagnoseHysteriaError,
   normalizeQuicPortSpec,
 } from '../../shared/hysteriaConfig';
+import { createLineSplitter, parseHysteriaLogLine } from '../../shared/hysteriaLogParser';
 import type { NodeProfile, TunnelStatus } from '../../shared/types';
 import { logger } from '../logger';
 import { inspectHysteriaBinary } from '../platform/binaryMgr';
@@ -403,25 +404,22 @@ export class QuicTunnelEngine {
       nextRetryAt: null,
     });
 
-    const handleOutput = (chunk: Buffer, isStderr: boolean) => {
-      const text = decodeSshOutputChunk(chunk);
-      const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-      for (const line of lines) {
-        const lower = line.toLowerCase();
-        if (lower.includes('connected to server')) {
-          connectedLogged = true;
-          logger.success('tunnel', `[QUIC] ${line}`);
-        } else if (isStderr || lower.includes('error') || lower.includes('failed')) {
-          this.lastOutput = line;
-          logger.warn('tunnel', `[QUIC] ${line}`);
-        } else {
-          logger.info('tunnel', `[QUIC] ${line}`);
-        }
+    const handleClientLine = (rawLine: string) => {
+      const parsed = parseHysteriaLogLine(rawLine, 'client');
+      if (!parsed) return;
+      if (parsed.isConnected) {
+        connectedLogged = true;
       }
+      if (parsed.isErrorLike) {
+        this.lastOutput = parsed.message.replace(/^\[QUIC\]\s*/, '');
+      }
+      logger.add(parsed.level, 'tunnel', parsed.message);
     };
+    const stdoutSplitter = createLineSplitter(handleClientLine);
+    const stderrSplitter = createLineSplitter(handleClientLine);
 
-    child.stdout?.on('data', (c: Buffer) => handleOutput(c, false));
-    child.stderr?.on('data', (c: Buffer) => handleOutput(c, true));
+    child.stdout?.on('data', (c: Buffer) => stdoutSplitter.push(decodeSshOutputChunk(c)));
+    child.stderr?.on('data', (c: Buffer) => stderrSplitter.push(decodeSshOutputChunk(c)));
 
     const startedAt = Date.now();
     this.pollTimer = setInterval(async () => {
@@ -499,6 +497,8 @@ export class QuicTunnelEngine {
     });
 
     child.once('exit', (code) => {
+      stdoutSplitter.flush();
+      stderrSplitter.flush();
       if (this.child !== child) return;
       this.child = null;
       this.clearTimers();

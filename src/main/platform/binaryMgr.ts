@@ -192,22 +192,45 @@ export async function importLocalHysteriaBinary(
   }
 }
 
-// ===== sing-box (Per-Process Split-TUN Kernel) =====
+// ===== sing-box (Per-Process Split-TUN Kernel & Server B UDP Port Hopper) =====
 
-export function getDefaultSingBoxBinaryPath(): string {
+export function getDefaultSingBoxBinaryPath(scope: 'clientA' | 'serverB' = 'clientA'): string {
   const filename = IS_WINDOWS ? 'sing-box.exe' : 'sing-box';
+  if (scope === 'serverB' && IS_WINDOWS) {
+    return path.join(SERVER_HYSTERIA_DIR, filename);
+  }
   return path.join(app.getPath('userData'), 'bin', filename);
 }
 
-export function resolveSingBoxBinaryPath(customPath?: string): string {
+export function resolveSingBoxBinaryPath(
+  customPath?: string,
+  scope: 'clientA' | 'serverB' = 'clientA'
+): string {
   const custom = (customPath || '').trim();
   if (custom && fs.existsSync(custom)) {
     return custom;
   }
 
-  const defaultPath = getDefaultSingBoxBinaryPath();
+  const defaultPath = getDefaultSingBoxBinaryPath(scope);
   if (fs.existsSync(defaultPath)) {
     return defaultPath;
+  }
+
+  // If serverB doesn't have its own ProgramData copy yet, check if clientA already downloaded one
+  if (scope === 'serverB') {
+    const clientCopy = getDefaultSingBoxBinaryPath('clientA');
+    if (fs.existsSync(clientCopy)) {
+      try {
+        fs.mkdirSync(path.dirname(defaultPath), { recursive: true });
+        fs.copyFileSync(clientCopy, defaultPath);
+        if (!IS_WINDOWS) {
+          fs.chmodSync(defaultPath, 0o755);
+        }
+        return defaultPath;
+      } catch {
+        return clientCopy;
+      }
+    }
   }
 
   if (app.isPackaged) {
@@ -221,8 +244,11 @@ export function resolveSingBoxBinaryPath(customPath?: string): string {
   return defaultPath;
 }
 
-export async function inspectSingBoxBinary(customPath?: string): Promise<BinaryStatusInfo> {
-  const binPath = resolveSingBoxBinaryPath(customPath);
+export async function inspectSingBoxBinary(
+  customPath?: string,
+  scope: 'clientA' | 'serverB' = 'clientA'
+): Promise<BinaryStatusInfo> {
+  const binPath = resolveSingBoxBinaryPath(customPath, scope);
   if (!fs.existsSync(binPath)) {
     return {
       installed: false,
@@ -353,12 +379,16 @@ async function resolveLatestSingBoxDownloadUrl(): Promise<string> {
  * extracts `sing-box.exe` into the managed bin directory, and validates with `sing-box version`.
  */
 export async function downloadSingBoxBinary(
-  customUrl?: string
+  customUrl?: string,
+  scope: 'clientA' | 'serverB' = 'clientA'
 ): Promise<ActionResult<BinaryStatusInfo>> {
-  const targetPath = getDefaultSingBoxBinaryPath();
+  const targetPath = getDefaultSingBoxBinaryPath(scope);
   const downloadUrl = (customUrl || '').trim() || (await resolveLatestSingBoxDownloadUrl());
 
-  logger.info('clientA', `正在从官方源下载 sing-box 进程级透明代理内核: ${downloadUrl}`);
+  logger.info(
+    scope,
+    `正在从官方源下载 sing-box ${scope === 'serverB' ? 'UDP 端口跳跃转发内核' : '进程级透明代理内核'}: ${downloadUrl}`
+  );
 
   const tempDownloadPath = path.join(
     os.tmpdir(),
@@ -391,13 +421,13 @@ export async function downloadSingBoxBinary(
     fs.writeFileSync(tempDownloadPath, Buffer.from(arrayBuf));
     await extractSingBoxArchive(tempDownloadPath, targetPath);
 
-    const info = await inspectSingBoxBinary();
+    const info = await inspectSingBoxBinary(undefined, scope);
     if (!info.installed) {
       throw new Error('二进制校验失败（sing-box version 返回异常）');
     }
 
     logger.success(
-      'clientA',
+      scope,
       `sing-box 内核下载并校验成功 (v${info.version ?? 'unknown'}) -> ${targetPath}`
     );
     return {
@@ -406,8 +436,8 @@ export async function downloadSingBoxBinary(
       data: info,
     };
   } catch (err) {
-    const msg = `下载 sing-box 失败: ${(err as Error).message}。若当前网络无法直连 GitHub，可先用代理浏览器从 SagerNet/sing-box Releases 下载 windows-amd64.zip 后点击「导入本地文件」（支持直接选 .zip 或 sing-box.exe）。`;
-    logger.error('clientA', msg);
+    const msg = `下载 sing-box 失败: ${(err as Error).message}。若当前网络无法直连 GitHub，可手动从 SagerNet/sing-box Releases 下载 windows-amd64.zip 后点击「导入本地 sing-box」（支持直接选 .zip 或 sing-box.exe）。`;
+    logger.error(scope, msg);
     return { ok: false, message: msg };
   } finally {
     try {
@@ -423,14 +453,15 @@ export async function downloadSingBoxBinary(
  * installs it to the managed bin directory, and verifies via `sing-box version`.
  */
 export async function importLocalSingBoxBinary(
-  sourceFilePath: string
+  sourceFilePath: string,
+  scope: 'clientA' | 'serverB' = 'clientA'
 ): Promise<ActionResult<BinaryStatusInfo>> {
   const cleanSrc = sourceFilePath.trim();
   if (!cleanSrc || !fs.existsSync(cleanSrc)) {
     return { ok: false, message: '所选 sing-box 文件不存在' };
   }
 
-  const targetPath = getDefaultSingBoxBinaryPath();
+  const targetPath = getDefaultSingBoxBinaryPath(scope);
   try {
     const lower = cleanSrc.toLowerCase();
     if (lower.endsWith('.zip') || lower.endsWith('.tar.gz') || lower.endsWith('.tgz')) {
@@ -445,7 +476,7 @@ export async function importLocalSingBoxBinary(
       }
     }
 
-    const info = await inspectSingBoxBinary();
+    const info = await inspectSingBoxBinary(undefined, scope);
     if (!info.installed) {
       return {
         ok: false,
@@ -454,7 +485,7 @@ export async function importLocalSingBoxBinary(
     }
 
     logger.success(
-      'clientA',
+      scope,
       `已导入并校验本地 sing-box 内核 (v${info.version ?? 'unknown'}) -> ${targetPath}`
     );
     return {
@@ -464,7 +495,7 @@ export async function importLocalSingBoxBinary(
     };
   } catch (err) {
     const msg = `导入 sing-box 失败: ${(err as Error).message}`;
-    logger.error('clientA', msg);
+    logger.error(scope, msg);
     return { ok: false, message: msg };
   }
 }

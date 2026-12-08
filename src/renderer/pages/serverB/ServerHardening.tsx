@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { isFirewallPortAllowed, isPort22FirewallRule } from '../../../shared/commandBuilders';
+import { buildDefaultQuicHopRange } from '../../../shared/hysteriaConfig';
 import type { ServerOverview } from '../../../shared/types';
 import { IconShield, IconWrench } from '../../components/Icons';
 import { StatusBadge } from '../../components/StatusBadge';
@@ -45,6 +46,7 @@ export const ServerHardening: React.FC<ServerHardeningProps> = ({
   );
   const [customFwPort, setCustomFwPort] = useState(53622);
   const [quicUdpPort, setQuicUdpPort] = useState(overview?.quicServer.udpPort ?? 53623);
+  const [quicPortRange, setQuicPortRange] = useState(overview?.quicServer.portRange ?? '');
   const [quicSni, setQuicSni] = useState(overview?.quicServer.sni ?? 'www.bing.com');
   const [quicMaxUpMbps, setQuicMaxUpMbps] = useState(overview?.quicServer.maxUpMbps ?? 200);
   const [quicMaxDownMbps, setQuicMaxDownMbps] = useState(overview?.quicServer.maxDownMbps ?? 200);
@@ -73,6 +75,7 @@ export const ServerHardening: React.FC<ServerHardeningProps> = ({
     );
     setCustomFwPort(overview.config.port === 22 ? 53622 : overview.config.port);
     setQuicUdpPort(overview.quicServer.udpPort || 53623);
+    setQuicPortRange(overview.quicServer.portRange || '');
     setQuicSni(overview.quicServer.sni || 'www.bing.com');
     setQuicMaxUpMbps(overview.quicServer.maxUpMbps || 200);
     setQuicMaxDownMbps(overview.quicServer.maxDownMbps || 200);
@@ -91,6 +94,7 @@ export const ServerHardening: React.FC<ServerHardeningProps> = ({
     overview?.config.maxSessions,
     overview?.config.maxStartups,
     overview?.quicServer.udpPort,
+    overview?.quicServer.portRange,
     overview?.quicServer.sni,
     overview?.quicServer.maxUpMbps,
     overview?.quicServer.maxDownMbps,
@@ -225,11 +229,27 @@ export const ServerHardening: React.FC<ServerHardeningProps> = ({
     }
   };
 
+  const handleImportSingBoxServer = async () => {
+    const file = await window.relayApi.selectFile('选择本地 sing-box 文件（支持 .exe 或 .zip）', [
+      { name: 'sing-box', extensions: ['exe', 'zip'] },
+    ]);
+    if (!file) return;
+    setBusy(true);
+    try {
+      const res = await window.relayApi.importSingBoxBinary(file, 'serverB');
+      onNotify(res.ok ? 'success' : 'error', res.message);
+      await onRefresh();
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleDeployQuicServer = async () => {
     setBusy(true);
     try {
       const res = await window.relayApi.deployQuicServer({
         udpPort: quicUdpPort,
+        portRange: quicPortRange.trim() || undefined,
         sni: quicSni,
         maxUpMbps: quicMaxUpMbps,
         maxDownMbps: quicMaxDownMbps,
@@ -281,10 +301,12 @@ export const ServerHardening: React.FC<ServerHardeningProps> = ({
   const isQuicDirty = Boolean(
     !overview?.quicServer.configured ||
       quicUdpPort !== overview.quicServer.udpPort ||
+      quicPortRange.trim() !== (overview.quicServer.portRange || '') ||
       quicSni.trim() !== overview.quicServer.sni ||
       quicMaxUpMbps !== overview.quicServer.maxUpMbps ||
       quicMaxDownMbps !== overview.quicServer.maxDownMbps ||
-      quicEnableObfs !== Boolean(overview.quicServer.obfsPassword)
+      quicEnableObfs !== Boolean(overview.quicServer.obfsPassword) ||
+      (Boolean(quicPortRange.trim()) && !overview.quicServer.hopRelayRunning)
   );
 
   const hasEnabledPort22Rule = Boolean(
@@ -326,7 +348,7 @@ export const ServerHardening: React.FC<ServerHardeningProps> = ({
               }
               label={
                 overview?.quicServer.running
-                  ? `运行中 (UDP :${overview.quicServer.udpPort})`
+                  ? `运行中 (UDP :${overview.quicServer.portRange || overview.quicServer.udpPort})`
                   : overview?.quicServer.binaryInstalled
                   ? '已安装未启动'
                   : '未安装'
@@ -335,19 +357,19 @@ export const ServerHardening: React.FC<ServerHardeningProps> = ({
           </span>
           <span className="mono" style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
             {overview?.quicServer.configured
-              ? `UDP :${overview.quicServer.udpPort} · SNI ${overview.quicServer.sni}`
+              ? `UDP :${overview.quicServer.portRange || overview.quicServer.udpPort} · SNI ${overview.quicServer.sni}`
               : '点击展开配置'}
           </span>
         </summary>
         <div className="advanced-drawer-body">
           <p className="card-subtitle">
-            基于 UDP QUIC + Brutal 拥塞控制 + Salamander 混淆，消除 TCP-over-TCP 队头阻塞；修改后重新在首页复制配对码即可同步至设备 A。
+            基于 UDP QUIC + Brutal 拥塞控制 + Salamander 混淆 + 可选 Windows UDP 端口跳跃，消除 TCP 队头阻塞并规避运营商单端口 QoS；修改后在首页重新复制配对码即可同步至设备 A。
           </p>
 
           <div className="row-wrap">
             {overview?.quicServer.binaryInstalled ? (
               <button className="btn btn-sm" disabled>
-                ✓ 已安装 ({overview.quicServer.binaryVersion ?? 'v2'})
+                ✓ Hysteria 2 已安装 ({overview.quicServer.binaryVersion ?? 'v2'})
               </button>
             ) : (
               <button
@@ -363,18 +385,22 @@ export const ServerHardening: React.FC<ServerHardeningProps> = ({
               onClick={handleImportQuicServer}
               disabled={busy}
             >
-              {overview?.quicServer.binaryInstalled ? '替换本地文件' : '导入本地 hysteria.exe'}
+              {overview?.quicServer.binaryInstalled ? '替换 hysteria.exe' : '导入本地 hysteria.exe'}
             </button>
-            <span className="mono" style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
-              {overview?.quicServer.binaryInstalled
-                ? overview.quicServer.binaryPath
-                : '尚未安装 hysteria.exe（单文件约 15MB）'}
-            </span>
+            <button
+              className="btn btn-sm"
+              onClick={handleImportSingBoxServer}
+              disabled={busy}
+            >
+              {overview?.quicServer.hopRelayInstalled
+                ? `✓ sing-box 转发器已就绪 (v${overview.quicServer.hopRelayBinaryVersion ?? '?'})`
+                : '离线导入 sing-box (.exe/.zip)'}
+            </button>
           </div>
 
           <div className="grid-4">
             <div className="field">
-              <label className="field-label">QUIC 监听 UDP 端口</label>
+              <label className="field-label">QUIC 监听 UDP 主端口</label>
               <input
                 className="input mono"
                 type="number"
@@ -415,6 +441,38 @@ export const ServerHardening: React.FC<ServerHardeningProps> = ({
             </div>
           </div>
 
+          <div className="row-wrap" style={{ alignItems: 'flex-end' }}>
+            <div className="field" style={{ flex: 1, minWidth: 240 }}>
+              <label className="field-label">
+                Windows UDP 端口跳跃范围（留空则关闭；推荐 15~30 个端口，如 {buildDefaultQuicHopRange(quicUdpPort)}）
+              </label>
+              <input
+                className="input mono"
+                value={quicPortRange}
+                onChange={(e) => setQuicPortRange(e.target.value)}
+                placeholder={`留空关闭，或填入 ${buildDefaultQuicHopRange(quicUdpPort)}`}
+              />
+            </div>
+            <button
+              className="btn btn-sm"
+              type="button"
+              onClick={() => setQuicPortRange(buildDefaultQuicHopRange(quicUdpPort))}
+              disabled={busy}
+            >
+              填入推荐 20 端口区间
+            </button>
+            {quicPortRange.trim() && (
+              <button
+                className="btn btn-sm btn-ghost"
+                type="button"
+                onClick={() => setQuicPortRange('')}
+                disabled={busy}
+              >
+                关闭跳跃
+              </button>
+            )}
+          </div>
+
           <label className="checkbox-row">
             <input
               type="checkbox"
@@ -434,8 +492,21 @@ export const ServerHardening: React.FC<ServerHardeningProps> = ({
                 <strong>
                   {overview.quicServer.startupTaskConfigured ? '已配置（重启自动拉起）' : '未配置'}
                 </strong>
+                {overview.quicServer.portRange && (
+                  <>
+                    {' · '}UDP 端口跳跃转发器：
+                    <strong>
+                      {overview.quicServer.hopRelayRunning
+                        ? `运行中（+${overview.quicServer.hopRelayPortCount} 端口）`
+                        : '未运行'}
+                    </strong>
+                    （自启：{overview.quicServer.hopRelayStartupTaskConfigured ? '已配置' : '未配置'}）
+                  </>
+                )}
                 {' · '}请在云控制台安全组入方向放行{' '}
-                <strong className="mono">UDP {overview.quicServer.udpPort}</strong>
+                <strong className="mono">
+                  UDP {overview.quicServer.portRange || overview.quicServer.udpPort}
+                </strong>
               </div>
             </div>
           )}
@@ -457,7 +528,7 @@ export const ServerHardening: React.FC<ServerHardeningProps> = ({
               }
             >
               {overview?.quicServer.running && !isQuicDirty
-                ? `✓ QUIC 服务运行中 (UDP :${overview.quicServer.udpPort})`
+                ? `✓ QUIC 服务运行中 (UDP :${overview.quicServer.portRange || overview.quicServer.udpPort})`
                 : overview?.quicServer.running
                 ? '保存修改并重启 QUIC'
                 : '一键生成证书、放行 UDP 并启动 QUIC'}
@@ -471,9 +542,16 @@ export const ServerHardening: React.FC<ServerHardeningProps> = ({
               <button
                 className="btn"
                 onClick={handleConfigureQuicTask}
-                disabled={busy || Boolean(overview?.quicServer.startupTaskConfigured)}
+                disabled={
+                  busy ||
+                  (Boolean(overview?.quicServer.startupTaskConfigured) &&
+                    (!overview?.quicServer.portRange ||
+                      Boolean(overview?.quicServer.hopRelayStartupTaskConfigured)))
+                }
               >
-                {overview?.quicServer.startupTaskConfigured
+                {overview?.quicServer.startupTaskConfigured &&
+                (!overview?.quicServer.portRange ||
+                  overview?.quicServer.hopRelayStartupTaskConfigured)
                   ? '✓ 已配置开机自启任务'
                   : '配置开机自启与崩溃自愈'}
               </button>

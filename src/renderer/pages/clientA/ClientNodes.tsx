@@ -128,10 +128,13 @@ export const ClientNodes: React.FC<ClientNodesProps> = ({
       setImportOpen(false);
       setPairingInput('');
       const verb = updatedExisting ? '已原地更新既有节点' : '已导入新节点';
+      const hopNote = payload.quic?.portRange
+        ? `与 UDP 端口跳跃 (${payload.quic.portRange})`
+        : '';
       onNotify(
         'success',
         hasQuic
-          ? `${verb}「${targetNode.name}」，已启用 QUIC (Hysteria 2) 跨国加速并同步主机指纹（无重复创建）！`
+          ? `${verb}「${targetNode.name}」，已启用 QUIC (Hysteria 2) 跨国加速${hopNote}并同步主机指纹（无重复创建）！`
           : payload.hostPublicKey
           ? `${verb}「${targetNode.name}」并同步主机指纹信任！`
           : `${verb}「${targetNode.name}」`

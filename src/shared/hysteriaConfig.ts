@@ -22,6 +22,45 @@ function toYamlPath(filePath: string): string {
 export const DEFAULT_QUIC_UP_MBPS = 20;
 export const DEFAULT_QUIC_DOWN_MBPS = 50;
 export const DEFAULT_QUIC_HOP_INTERVAL_SEC = 30;
+export const DEFAULT_QUIC_HOP_PORT_COUNT = 20;
+export const MAX_SERVER_HOP_PORTS = 60;
+
+/**
+ * Returns a sensible contiguous UDP port hopping range starting at `baseUdpPort`
+ * (e.g., 53623 -> "53623-53642" for 20 ports).
+ */
+export function buildDefaultQuicHopRange(
+  baseUdpPort: number,
+  count = DEFAULT_QUIC_HOP_PORT_COUNT
+): string {
+  const safeBase = Number.isInteger(baseUdpPort) && baseUdpPort >= 1 && baseUdpPort <= 65535
+    ? baseUdpPort
+    : 53623;
+  const safeCount = Math.max(2, Math.min(MAX_SERVER_HOP_PORTS, Math.round(count)));
+  const end = Math.min(65535, safeBase + safeCount - 1);
+  const start = Math.max(1, end - safeCount + 1);
+  return `${start}-${end}`;
+}
+
+function compactPortsToTokens(sortedUniquePorts: number[]): string[] {
+  if (sortedUniquePorts.length === 0) return [];
+  const tokens: string[] = [];
+  let rangeStart = sortedUniquePorts[0];
+  let rangeEnd = sortedUniquePorts[0];
+
+  for (let i = 1; i < sortedUniquePorts.length; i += 1) {
+    const p = sortedUniquePorts[i];
+    if (p === rangeEnd + 1) {
+      rangeEnd = p;
+    } else {
+      tokens.push(rangeStart === rangeEnd ? String(rangeStart) : `${rangeStart}-${rangeEnd}`);
+      rangeStart = p;
+      rangeEnd = p;
+    }
+  }
+  tokens.push(rangeStart === rangeEnd ? String(rangeStart) : `${rangeStart}-${rangeEnd}`);
+  return tokens;
+}
 
 /**
  * Validates and normalizes an optional Hysteria 2 UDP port hopping spec
@@ -83,6 +122,148 @@ export function normalizeQuicPortSpec(
     portSpec: normalizedParts.join(','),
     isMultiPort,
   };
+}
+
+export interface ExpandedQuicPortRange {
+  enabled: boolean;
+  /** Compact canonical port spec including baseUdpPort (e.g. "53623-53642"), or "" if disabled */
+  portSpec: string;
+  /** Sorted unique list of all UDP ports exposed to clients */
+  allPorts: number[];
+  /** Extra ports forwarded to 127.0.0.1:baseUdpPort by the Windows sing-box UDP hopper */
+  extraPorts: number[];
+  /** Compact port/range tokens suitable for Windows Firewall `-LocalPort` */
+  firewallTokens: string[];
+}
+
+/**
+ * Expands and validates a server-side UDP port hopping range for Windows Device B.
+ * Ensures `baseUdpPort` is owned by `hysteria.exe` while `extraPorts` are forwarded
+ * to `127.0.0.1:baseUdpPort` by the companion `sing-box` UDP hopper.
+ */
+export function expandQuicPortRange(
+  portRange: string | undefined,
+  baseUdpPort: number,
+  maxPorts = MAX_SERVER_HOP_PORTS
+): ExpandedQuicPortRange {
+  if (!Number.isInteger(baseUdpPort) || baseUdpPort < 1 || baseUdpPort > 65535) {
+    throw new Error(`无效 QUIC UDP 主端口: ${baseUdpPort}`);
+  }
+  const raw = (portRange || '').trim();
+  if (!raw) {
+    return {
+      enabled: false,
+      portSpec: '',
+      allPorts: [baseUdpPort],
+      extraPorts: [],
+      firewallTokens: [String(baseUdpPort)],
+    };
+  }
+
+  const { portSpec: normalized } = normalizeQuicPortSpec(raw, baseUdpPort);
+  const portSet = new Set<number>([baseUdpPort]);
+
+  for (const part of normalized.split(',')) {
+    const rangeMatch = part.match(/^(\d+)-(\d+)$/);
+    if (rangeMatch) {
+      const start = Number.parseInt(rangeMatch[1], 10);
+      const end = Number.parseInt(rangeMatch[2], 10);
+      if (end - start + 1 > maxPorts) {
+        throw new Error(
+          `Windows 端口跳跃区间最多支持 ${maxPorts} 个端口（推荐 15~30 个，例如 ${buildDefaultQuicHopRange(baseUdpPort)}），当前区间 ${part} 包含 ${end - start + 1} 个端口`
+        );
+      }
+      for (let p = start; p <= end; p += 1) {
+        portSet.add(p);
+      }
+    } else {
+      portSet.add(Number.parseInt(part, 10));
+    }
+    if (portSet.size > maxPorts) {
+      throw new Error(
+        `Windows 端口跳跃总数最多支持 ${maxPorts} 个端口（推荐 15~30 个，例如 ${buildDefaultQuicHopRange(baseUdpPort)}）`
+      );
+    }
+  }
+
+  const allPorts = Array.from(portSet).sort((a, b) => a - b);
+  const extraPorts = allPorts.filter((p) => p !== baseUdpPort);
+  const firewallTokens = compactPortsToTokens(allPorts);
+
+  if (extraPorts.length === 0) {
+    return {
+      enabled: false,
+      portSpec: '',
+      allPorts: [baseUdpPort],
+      extraPorts: [],
+      firewallTokens: [String(baseUdpPort)],
+    };
+  }
+
+  return {
+    enabled: true,
+    portSpec: firewallTokens.join(','),
+    allPorts,
+    extraPorts,
+    firewallTokens,
+  };
+}
+
+/**
+ * Generates a lightweight `sing-box` JSON config that forwards multiple external UDP ports
+ * to the local Hysteria 2 server (`127.0.0.1:<baseUdpPort>`), enabling native UDP port hopping
+ * on Windows Server B where Linux iptables/nftables DNAT is unavailable.
+ */
+export function buildSingBoxUdpHopperConfig(params: {
+  baseUdpPort: number;
+  forwardPorts: number[];
+}): string {
+  const { baseUdpPort, forwardPorts } = params;
+  if (!Number.isInteger(baseUdpPort) || baseUdpPort < 1 || baseUdpPort > 65535) {
+    throw new Error(`无效 QUIC UDP 目标端口: ${baseUdpPort}`);
+  }
+  const uniquePorts = Array.from(
+    new Set(
+      forwardPorts.filter(
+        (p) => Number.isInteger(p) && p >= 1 && p <= 65535 && p !== baseUdpPort
+      )
+    )
+  ).sort((a, b) => a - b);
+
+  if (uniquePorts.length === 0) {
+    throw new Error('UDP 端口跳跃转发列表不能为空');
+  }
+  if (uniquePorts.length >= MAX_SERVER_HOP_PORTS) {
+    throw new Error(`UDP 端口跳跃转发端口数过多（上限 ${MAX_SERVER_HOP_PORTS - 1}）`);
+  }
+
+  const config = {
+    log: {
+      level: 'warn',
+      timestamp: false,
+    },
+    inbounds: uniquePorts.map((port) => ({
+      type: 'direct',
+      tag: `udp-hop-${port}`,
+      listen: '0.0.0.0',
+      listen_port: port,
+      network: 'udp',
+      override_address: '127.0.0.1',
+      override_port: baseUdpPort,
+      udp_timeout: '2m',
+    })),
+    outbounds: [
+      {
+        type: 'direct',
+        tag: 'direct',
+      },
+    ],
+    route: {
+      final: 'direct',
+    },
+  };
+
+  return JSON.stringify(config, null, 2);
 }
 
 /**

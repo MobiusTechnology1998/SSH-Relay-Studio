@@ -3,6 +3,7 @@ import { app } from 'electron';
 import fs from 'fs';
 import path from 'path';
 import { decodeSshOutputChunk } from '../../shared/commandBuilders';
+import { createLineSplitter, stripAnsi } from '../../shared/hysteriaLogParser';
 import {
   buildSingBoxTunConfig,
   DEFAULT_PROCESS_TUN_INTERFACE,
@@ -251,26 +252,25 @@ export class ProcessTunManager {
         resolve(res);
       };
 
-      const onOutput = (chunk: Buffer) => {
-        const text = decodeSshOutputChunk(chunk).trim();
-        if (!text) return;
-        this.recentOutput = `${this.recentOutput}\n${text}`.slice(-4000);
-
-        for (const rawLine of text.split(/\r?\n/)) {
-          const line = rawLine.trim();
-          if (!line) continue;
-          const lower = line.toLowerCase();
-          if (lower.includes('sing-box started')) {
-            finish({ ok: true });
-          }
-          if (lower.includes('fatal') || lower.includes('error')) {
-            logger.warn('clientA', `[sing-box] ${line}`);
-          }
+      const handleTunLine = (rawLine: string) => {
+        const line = stripAnsi(rawLine).trim();
+        if (!line) return;
+        this.recentOutput = `${this.recentOutput}\n${line}`.slice(-4000);
+        const lower = line.toLowerCase();
+        if (lower.includes('sing-box started')) {
+          finish({ ok: true });
+        }
+        if (lower.includes('fatal')) {
+          logger.error('clientA', `[sing-box] ${line}`);
+        } else if (lower.includes('error')) {
+          logger.warn('clientA', `[sing-box] ${line}`);
         }
       };
+      const stdoutSplitter = createLineSplitter(handleTunLine);
+      const stderrSplitter = createLineSplitter(handleTunLine);
 
-      child.stdout?.on('data', onOutput);
-      child.stderr?.on('data', onOutput);
+      child.stdout?.on('data', (chunk: Buffer) => stdoutSplitter.push(decodeSshOutputChunk(chunk)));
+      child.stderr?.on('data', (chunk: Buffer) => stderrSplitter.push(decodeSshOutputChunk(chunk)));
 
       child.once('error', (err) => {
         if (epoch !== this.sessionEpoch) return;
@@ -278,6 +278,8 @@ export class ProcessTunManager {
       });
 
       child.once('exit', (code, signal) => {
+        stdoutSplitter.flush();
+        stderrSplitter.flush();
         if (epoch !== this.sessionEpoch) return;
         this.child = null;
         if (!settled) {

@@ -22,7 +22,7 @@ describe('pairingCodec', () => {
     expect(decoded.hostPublicKey).toContain('ssh-ed25519');
   });
 
-  it('round-trips a Device B pairing payload with embedded QUIC/Hysteria2 info', () => {
+  it('round-trips a Device B pairing payload with embedded QUIC/Hysteria2 info and port hopping', () => {
     const token = encodePairingToken({
       version: 1,
       name: '东京跨国节点',
@@ -36,6 +36,8 @@ describe('pairingCodec', () => {
         certPinSha256: 'AA:BB:CC:DD',
         sni: 'www.bing.com',
         obfsPassword: 'obfs-password',
+        portRange: '53623-53642',
+        hopIntervalSec: 30,
       },
       createdAt: 1700000000000,
     });
@@ -47,6 +49,8 @@ describe('pairingCodec', () => {
       certPinSha256: 'AA:BB:CC:DD',
       sni: 'www.bing.com',
       obfsPassword: 'obfs-password',
+      portRange: '53623-53642',
+      hopIntervalSec: 30,
     });
   });
 

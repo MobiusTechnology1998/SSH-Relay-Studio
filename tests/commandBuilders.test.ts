@@ -316,17 +316,40 @@ describe('commandBuilders', () => {
       createdAt: 1000,
     };
 
-    const updated = upsertNodeFromPairing([BASE_NODE], payload, 2000);
+    const updated = upsertNodeFromPairing(
+      [BASE_NODE],
+      {
+        ...payload,
+        quic: { ...payload.quic, portRange: '53623-53642', hopIntervalSec: 30 },
+      },
+      2000
+    );
     expect(updated.updatedExisting).toBe(true);
     expect(updated.nodes).toHaveLength(1);
     expect(updated.targetNode.id).toBe(BASE_NODE.id);
     expect(updated.targetNode.name).toBe(BASE_NODE.name);
     expect(updated.targetNode.engine).toBe('hysteria2');
     expect(updated.targetNode.quicAuthToken).toBe('tok123');
+    expect(updated.targetNode.quicPortRange).toBe('53623-53642');
+    expect(updated.targetNode.quicHopIntervalSec).toBe(30);
 
-    const created = upsertNodeFromPairing(updated.nodes, { ...payload, host: '198.51.100.22' }, 3000);
+    // Re-importing without portRange clears it seamlessly
+    const cleared = upsertNodeFromPairing(updated.nodes, payload, 2500);
+    expect(cleared.targetNode.quicPortRange).toBe('');
+
+    const created = upsertNodeFromPairing(
+      updated.nodes,
+      {
+        ...payload,
+        host: '198.51.100.22',
+        quic: { ...payload.quic, portRange: '53623-53642', hopIntervalSec: 45 },
+      },
+      3000
+    );
     expect(created.updatedExisting).toBe(false);
     expect(created.nodes).toHaveLength(2);
+    expect(created.targetNode.quicPortRange).toBe('53623-53642');
+    expect(created.targetNode.quicHopIntervalSec).toBe(45);
   });
 
   it('parses Windows reg.exe query REG_DWORD output regardless of OS language', () => {

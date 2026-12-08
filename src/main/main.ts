@@ -534,11 +534,15 @@ function registerIpcHandlers(): void {
     (_e, scope: 'clientA' | 'serverB', filePath: string) =>
       importLocalHysteriaBinary(scope, filePath)
   );
-  ipcMain.handle('engine:downloadSingBox', (_e, customUrl?: string) =>
-    downloadSingBoxBinary(customUrl)
+  ipcMain.handle(
+    'engine:downloadSingBox',
+    (_e, customUrl?: string, scope: 'clientA' | 'serverB' = 'clientA') =>
+      downloadSingBoxBinary(customUrl, scope)
   );
-  ipcMain.handle('engine:importSingBox', (_e, filePath: string) =>
-    importLocalSingBoxBinary(filePath)
+  ipcMain.handle(
+    'engine:importSingBox',
+    (_e, filePath: string, scope: 'clientA' | 'serverB' = 'clientA') =>
+      importLocalSingBoxBinary(filePath, scope)
   );
 
   // ===== Server B =====

@@ -1,9 +1,10 @@
 import crypto from 'crypto';
+import { stripAnsi } from '../shared/hysteriaLogParser';
 import type { LogEntry } from '../shared/types';
 
 type LogListener = (entry: LogEntry) => void;
 
-const MAX_LOGS = 400;
+const MAX_LOGS = 800;
 
 class AppLogger {
   private entries: LogEntry[] = [];
@@ -19,7 +20,7 @@ class AppLogger {
       timestamp: Date.now(),
       level,
       source,
-      message: message.trim(),
+      message: stripAnsi(message).trim(),
     };
     this.entries.push(entry);
     if (this.entries.length > MAX_LOGS) {

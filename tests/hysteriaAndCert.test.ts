@@ -1,9 +1,12 @@
 import crypto from 'crypto';
 import { describe, expect, it } from 'vitest';
 import {
+  buildDefaultQuicHopRange,
   buildHysteriaClientYaml,
   buildHysteriaServerYaml,
+  buildSingBoxUdpHopperConfig,
   diagnoseHysteriaError,
+  expandQuicPortRange,
   normalizeQuicPortSpec,
   parseOpenSshVersion,
 } from '../src/shared/hysteriaConfig';
@@ -144,5 +147,48 @@ describe('hysteriaConfig & selfSignedCert', () => {
     expect(diagnoseHysteriaError('timeout: no recent network activity')).toContain('UDP');
     expect(diagnoseHysteriaError('authentication failed (403)')).toContain('鉴权');
     expect(diagnoseHysteriaError('tls: certificate pin mismatch')).toContain('pinSHA256');
+  });
+
+  it('expands server-side UDP port hopping ranges and builds sing-box UDP hopper config', () => {
+    expect(buildDefaultQuicHopRange(53623)).toBe('53623-53642');
+    expect(buildDefaultQuicHopRange(65530)).toBe('65516-65535');
+
+    const disabled = expandQuicPortRange('', 53623);
+    expect(disabled.enabled).toBe(false);
+    expect(disabled.extraPorts).toEqual([]);
+
+    const expanded = expandQuicPortRange('53623-53627', 53623);
+    expect(expanded.enabled).toBe(true);
+    expect(expanded.portSpec).toBe('53623-53627');
+    expect(expanded.allPorts).toEqual([53623, 53624, 53625, 53626, 53627]);
+    expect(expanded.extraPorts).toEqual([53624, 53625, 53626, 53627]);
+    expect(expanded.firewallTokens).toEqual(['53623-53627']);
+
+    // Adjacent range without base port automatically merges base port
+    const merged = expandQuicPortRange('53624-53626', 53623);
+    expect(merged.portSpec).toBe('53623-53626');
+    expect(merged.extraPorts).toEqual([53624, 53625, 53626]);
+
+    // Reject oversized ranges on Windows
+    expect(() => expandQuicPortRange('20000-50000', 53623)).toThrow(/最多支持/);
+
+    const hopperJson = buildSingBoxUdpHopperConfig({
+      baseUdpPort: 53623,
+      forwardPorts: expanded.extraPorts,
+    });
+    const parsed = JSON.parse(hopperJson);
+    expect(parsed.inbounds).toHaveLength(4);
+    expect(parsed.inbounds[0]).toEqual({
+      type: 'direct',
+      tag: 'udp-hop-53624',
+      listen: '0.0.0.0',
+      listen_port: 53624,
+      network: 'udp',
+      override_address: '127.0.0.1',
+      override_port: 53623,
+      udp_timeout: '2m',
+    });
+    expect(parsed.outbounds).toEqual([{ type: 'direct', tag: 'direct' }]);
+    expect(parsed.route).toEqual({ final: 'direct' });
   });
 });

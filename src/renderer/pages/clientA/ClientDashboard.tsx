@@ -307,10 +307,13 @@ export const ClientDashboard: React.FC<ClientDashboardProps> = ({
       });
       setPairingInput('');
       const verb = updatedExisting ? '已更新现有节点' : '已导入';
+      const hopNote = payload.quic?.portRange
+        ? `（含 UDP 端口跳跃 ${payload.quic.portRange}）`
+        : '';
       onNotify(
         'success',
         hasQuic
-          ? `配对完成！${verb}「${targetNode.name}」并自动启用 QUIC 加速与主机指纹信任，点击「启动加速」即可使用。`
+          ? `配对完成！${verb}「${targetNode.name}」并自动启用 QUIC 加速${hopNote}与主机指纹信任，点击「启动加速」即可使用。`
           : `配对完成！${verb}「${targetNode.name}」并自动信任主机指纹，点击「启动加速」即可使用。`
       );
     } catch (err) {

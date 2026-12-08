@@ -128,6 +128,7 @@ export interface AppSettings {
     useAdminAuthorizedKeys: boolean;
     customAuthorizedKeysPath: string;
     quicUdpPort?: number;
+    quicPortRange?: string;
     quicSni?: string;
     quicMaxUpMbps?: number;
     quicMaxDownMbps?: number;
@@ -272,6 +273,8 @@ export interface QuicPairingInfo {
   certPinSha256: string;
   sni: string;
   obfsPassword?: string;
+  portRange?: string;
+  hopIntervalSec?: number;
 }
 
 export interface PairingPayload {
@@ -300,6 +303,7 @@ export interface OpenSshServiceStatus {
 
 export interface QuicServerConfigInput {
   udpPort: number;
+  portRange?: string; // Optional UDP port hopping range, e.g. "53623-53642"
   sni: string;
   maxUpMbps: number;
   maxDownMbps: number;
@@ -314,6 +318,7 @@ export interface QuicServerStatus {
   running: boolean;
   pid: number | null;
   udpPort: number;
+  portRange: string;
   sni: string;
   authToken: string;
   obfsPassword: string;
@@ -321,6 +326,13 @@ export interface QuicServerStatus {
   maxUpMbps: number;
   maxDownMbps: number;
   startupTaskConfigured: boolean;
+  hopRelayInstalled: boolean;
+  hopRelayBinaryPath: string;
+  hopRelayBinaryVersion: string | null;
+  hopRelayRunning: boolean;
+  hopRelayPid: number | null;
+  hopRelayPortCount: number;
+  hopRelayStartupTaskConfigured: boolean;
   lastError: string | null;
 }
 

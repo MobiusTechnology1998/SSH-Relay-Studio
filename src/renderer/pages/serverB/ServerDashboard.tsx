@@ -1,5 +1,10 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { isFirewallPortAllowed, isPort22FirewallRule } from '../../../shared/commandBuilders';
+import {
+  buildDefaultQuicHopRange,
+  DEFAULT_QUIC_HOP_INTERVAL_SEC,
+  expandQuicPortRange,
+} from '../../../shared/hysteriaConfig';
 import { encodePairingToken } from '../../../shared/pairingCodec';
 import type { EnvironmentInfo, ServerOverview } from '../../../shared/types';
 import { IconCheck, IconCopy, IconRefresh, IconServer } from '../../components/Icons';
@@ -32,6 +37,9 @@ export const ServerDashboard: React.FC<ServerDashboardProps> = ({
   const [targetPort, setTargetPort] = useState(53622);
   const [enableQuic, setEnableQuic] = useState(true);
   const [quicUdpPort, setQuicUdpPort] = useState(53623);
+  const [enablePortHopping, setEnablePortHopping] = useState(true);
+  const [quicHopRange, setQuicHopRange] = useState(buildDefaultQuicHopRange(53623));
+  const [hopInitSynced, setHopInitSynced] = useState(false);
   const [exportHost, setExportHost] = useState('');
   const [busy, setBusy] = useState(false);
   const [deployLogs, setDeployLogs] = useState<DeployLogItem[]>([]);
@@ -42,8 +50,20 @@ export const ServerDashboard: React.FC<ServerDashboardProps> = ({
     if (overview.config.port && overview.config.port !== 22) {
       setTargetPort(overview.config.port);
     }
+    const basePort = overview.quicServer.udpPort || 53623;
     if (overview.quicServer.udpPort) {
-      setQuicUdpPort(overview.quicServer.udpPort);
+      setQuicUdpPort(basePort);
+    }
+    if (!hopInitSynced) {
+      if (overview.quicServer.configured) {
+        const hasRange = Boolean(overview.quicServer.portRange);
+        setEnablePortHopping(hasRange);
+        setQuicHopRange(overview.quicServer.portRange || buildDefaultQuicHopRange(basePort));
+      } else {
+        setEnablePortHopping(true);
+        setQuicHopRange(buildDefaultQuicHopRange(basePort));
+      }
+      setHopInitSynced(true);
     }
     if (!exportHost) {
       const candidate = overview.detectedPublicIp || overview.localIps[0] || '';
@@ -51,10 +71,35 @@ export const ServerDashboard: React.FC<ServerDashboardProps> = ({
     }
   }, [
     overview?.config.port,
+    overview?.quicServer.configured,
     overview?.quicServer.udpPort,
+    overview?.quicServer.portRange,
     overview?.detectedPublicIp,
     overview?.localIps,
+    hopInitSynced,
   ]);
+
+  const hopPreview = useMemo(() => {
+    if (!enableQuic || !enablePortHopping) {
+      return { valid: true, portSpec: '', count: 1, error: null as string | null };
+    }
+    try {
+      const expanded = expandQuicPortRange(quicHopRange, quicUdpPort);
+      return {
+        valid: true,
+        portSpec: expanded.portSpec,
+        count: expanded.allPorts.length,
+        error: null as string | null,
+      };
+    } catch (err) {
+      return {
+        valid: false,
+        portSpec: '',
+        count: 0,
+        error: (err as Error).message,
+      };
+    }
+  }, [enableQuic, enablePortHopping, quicHopRange, quicUdpPort]);
 
   const svcRunning = overview?.service.status === 'Running';
   const step1Done = Boolean(
@@ -72,17 +117,35 @@ export const ServerDashboard: React.FC<ServerDashboardProps> = ({
       overview.updatePolicy.autoRebootDisabled &&
       overview.systemTuning.tuned
   );
+  const hopDesired = enableQuic && enablePortHopping && hopPreview.valid && Boolean(hopPreview.portSpec);
+  const hopStateMatches = !hopDesired
+    ? !overview?.quicServer.portRange
+    : Boolean(
+        overview?.quicServer.portRange === hopPreview.portSpec &&
+          overview?.quicServer.hopRelayRunning &&
+          overview?.quicServer.hopRelayStartupTaskConfigured
+      );
   const quicReady = Boolean(
     overview?.quicServer.running &&
       overview?.quicServer.configured &&
       overview?.quicServer.udpPort === quicUdpPort &&
-      overview?.quicServer.startupTaskConfigured
+      overview?.quicServer.startupTaskConfigured &&
+      hopStateMatches
   );
-  const step2Done = sshHardened && (!enableQuic || quicReady);
+  const step2Done = sshHardened && (!enableQuic || (hopPreview.valid && quicReady));
 
   const port22StillEnabled = Boolean(
     overview?.firewallRules.some((r) => isPort22FirewallRule(r))
   );
+
+  const handleQuicPortChange = (nextPort: number) => {
+    const safePort = nextPort || 53623;
+    const prevDefault = buildDefaultQuicHopRange(quicUdpPort);
+    setQuicUdpPort(safePort);
+    if (!quicHopRange.trim() || quicHopRange.trim() === prevDefault) {
+      setQuicHopRange(buildDefaultQuicHopRange(safePort));
+    }
+  };
 
   const handleAuthorizeKey = async () => {
     if (!pubKeyInput.trim()) {
@@ -110,14 +173,24 @@ export const ServerDashboard: React.FC<ServerDashboardProps> = ({
       onNotify('error', '防锁死拦截：请先完成第 1 步（粘贴并授权至少 1 个设备 A 公钥）');
       return;
     }
+    if (enableQuic && enablePortHopping && !hopPreview.valid) {
+      onNotify('error', hopPreview.error || 'UDP 端口跳跃范围格式无效');
+      return;
+    }
 
+    const desiredPortRange = enablePortHopping ? hopPreview.portSpec : '';
     const steps: DeployLogItem[] = [
       { label: '1. 检查并启动 OpenSSH Server', state: 'pending' },
       { label: `2. 放行 TCP ${targetPort}、加固 sshd_config（禁用密码 + 弱网高并发）`, state: 'pending' },
       { label: '3. 检查崩溃 5s 自愈、禁自动更新重启与跨国弱网 TCP 调优', state: 'pending' },
     ];
     if (enableQuic) {
-      steps.push({ label: `4. 部署并启动 QUIC (Hysteria 2) 跨国弱网引擎 (UDP ${quicUdpPort})`, state: 'pending' });
+      steps.push({
+        label: desiredPortRange
+          ? `4. 部署 QUIC (Hysteria 2) 与 UDP 端口跳跃 (${desiredPortRange})`
+          : `4. 部署并启动 QUIC (Hysteria 2) 跨国弱网引擎 (UDP ${quicUdpPort})`,
+        state: 'pending',
+      });
     }
     setDeployLogs([...steps]);
     setBusy(true);
@@ -225,9 +298,15 @@ export const ServerDashboard: React.FC<ServerDashboardProps> = ({
         }
       }
 
-      // Step 4 (Optional): QUIC / Hysteria 2 (skip already-running matching engine & existing task)
+      // Step 4 (Optional): QUIC / Hysteria 2 + Optional Windows UDP Port Hopping
       if (enableQuic) {
-        mark(3, 'active', '检查内核、服务与开机自启状态...');
+        mark(
+          3,
+          'active',
+          desiredPortRange
+            ? '检查 Hysteria 2、sing-box 转发器与开机自启...'
+            : '检查内核、服务与开机自启状态...'
+        );
         if (!fresh.quicServer.binaryInstalled) {
           const dlRes = await window.relayApi.downloadHysteriaBinary('serverB');
           if (!dlRes.ok) {
@@ -238,15 +317,24 @@ export const ServerDashboard: React.FC<ServerDashboardProps> = ({
           }
         }
 
+        const hopAlreadyRunningMatch = desiredPortRange
+          ? fresh.quicServer.portRange === desiredPortRange && fresh.quicServer.hopRelayRunning
+          : !fresh.quicServer.portRange && !fresh.quicServer.hopRelayRunning;
+
         const quicAlreadyRunningMatch =
           fresh.quicServer.running &&
           fresh.quicServer.configured &&
           fresh.quicServer.udpPort === quicUdpPort &&
-          Boolean(fresh.quicServer.obfsPassword);
+          Boolean(fresh.quicServer.obfsPassword) &&
+          hopAlreadyRunningMatch;
 
         if (!quicAlreadyRunningMatch) {
+          if (desiredPortRange && !fresh.quicServer.hopRelayInstalled) {
+            mark(3, 'active', '正在自动下载 sing-box UDP 端口跳跃内核...');
+          }
           const quicRes = await window.relayApi.deployQuicServer({
             udpPort: quicUdpPort,
+            portRange: desiredPortRange || undefined,
             sni: fresh.quicServer.sni || 'www.bing.com',
             maxUpMbps: fresh.quicServer.maxUpMbps || 200,
             maxDownMbps: fresh.quicServer.maxDownMbps || 200,
@@ -260,19 +348,31 @@ export const ServerDashboard: React.FC<ServerDashboardProps> = ({
           }
         }
 
-        if (!fresh.quicServer.startupTaskConfigured) {
+        const tasksReady =
+          fresh.quicServer.startupTaskConfigured &&
+          (!desiredPortRange || fresh.quicServer.hopRelayStartupTaskConfigured);
+        if (!tasksReady || !quicAlreadyRunningMatch) {
           await window.relayApi.configureQuicStartupTask();
         }
         mark(
           3,
           'done',
-          quicAlreadyRunningMatch && fresh.quicServer.startupTaskConfigured
-            ? `UDP ${quicUdpPort} 已就绪（跳过）`
+          quicAlreadyRunningMatch && tasksReady
+            ? desiredPortRange
+              ? `UDP ${desiredPortRange} 已就绪（跳过）`
+              : `UDP ${quicUdpPort} 已就绪（跳过）`
+            : desiredPortRange
+            ? `UDP ${desiredPortRange} 端口跳跃运行中`
             : `UDP ${quicUdpPort} 运行中`
         );
       }
 
-      onNotify('success', '中转端已按当前状态完成补齐与优化！现在可直接复制配对码发给设备 A。');
+      onNotify(
+        'success',
+        desiredPortRange
+          ? `中转端与 UDP 端口跳跃 (${desiredPortRange}) 已就绪！请在云安全组放行 UDP ${desiredPortRange} 后复制配对码发给设备 A。`
+          : '中转端已按当前状态完成补齐与优化！现在可直接复制配对码发给设备 A。'
+      );
       await onRefresh(false);
     } finally {
       setBusy(false);
@@ -296,6 +396,8 @@ export const ServerDashboard: React.FC<ServerDashboardProps> = ({
               certPinSha256: qs.certPinSha256,
               sni: qs.sni,
               obfsPassword: qs.obfsPassword || undefined,
+              portRange: qs.portRange || undefined,
+              hopIntervalSec: qs.portRange ? DEFAULT_QUIC_HOP_INTERVAL_SEC : undefined,
             }
           : undefined;
 
@@ -315,7 +417,9 @@ export const ServerDashboard: React.FC<ServerDashboardProps> = ({
       setTimeout(() => setCopiedRecently(false), 3000);
       onNotify(
         'success',
-        quic
+        quic?.portRange
+          ? `已生成并复制配对码（含 SSH 指纹 + QUIC + UDP 端口跳跃 ${quic.portRange}），直接粘贴到设备 A 即可！`
+          : quic
           ? '已生成并复制配对码（含 SSH 指纹 + QUIC 跨国加速参数），直接粘贴到设备 A 即可！'
           : '已生成并复制配对码（含 SSH 主机指纹），直接粘贴到设备 A 即可！'
       );
@@ -345,6 +449,13 @@ export const ServerDashboard: React.FC<ServerDashboardProps> = ({
       setBusy(false);
     }
   };
+
+  const activeUdpDisplay =
+    overview?.quicServer.portRange || String(overview?.quicServer.udpPort ?? quicUdpPort);
+  const desiredUdpDisplay =
+    enableQuic && enablePortHopping && hopPreview.valid && hopPreview.portSpec
+      ? hopPreview.portSpec
+      : String(quicUdpPort);
 
   return (
     <div className="stack-md">
@@ -389,16 +500,28 @@ export const ServerDashboard: React.FC<ServerDashboardProps> = ({
           <div className="row-between">
             <span className="metric-label">QUIC 跨国加速 (Hysteria 2)</span>
             <StatusBadge
-              variant={quicReady ? 'success' : 'neutral'}
-              label={quicReady ? `UDP ${overview?.quicServer.udpPort}` : '未启用'}
+              variant={quicReady ? 'success' : overview?.quicServer.running ? 'warn' : 'neutral'}
+              label={
+                overview?.quicServer.running
+                  ? `UDP ${activeUdpDisplay}`
+                  : '未启用'
+              }
             />
           </div>
           <div className="metric-value" style={{ marginTop: 6, fontSize: 15 }}>
-            {quicReady ? '运行中 (Brutal)' : '待开启'}
+            {overview?.quicServer.running
+              ? overview.quicServer.portRange && overview.quicServer.hopRelayRunning
+                ? `运行中 · 端口跳跃 (${overview.quicServer.hopRelayPortCount + 1} 端口)`
+                : '运行中 (Brutal)'
+              : '待开启'}
           </div>
           <div className="metric-sub">
-            {quicReady
-              ? `自启任务：${overview?.quicServer.startupTaskConfigured ? '已配置' : '未配置'}`
+            {overview?.quicServer.running
+              ? `自启任务：${overview.quicServer.startupTaskConfigured ? '已配置' : '未配置'}${
+                  overview.quicServer.portRange
+                    ? ` · 跳跃自启：${overview.quicServer.hopRelayStartupTaskConfigured ? '已配置' : '待补齐'}`
+                    : ''
+                }`
               : '推荐开启，大幅提升跨国丢包弱网速度'}
           </div>
         </div>
@@ -492,7 +615,7 @@ export const ServerDashboard: React.FC<ServerDashboardProps> = ({
               单次点击自动完成：安装启动 OpenSSH → 切换高位端口并关闭密码登录 → 放行防火墙 → 崩溃自愈/防重启/TCP CUBIC 调优 → 可选一键启用 QUIC (Hysteria 2) 跨国加速。
             </p>
 
-            <div className="row-wrap" style={{ marginBottom: 10 }}>
+            <div className="row-wrap" style={{ marginBottom: 8 }}>
               <label className="field-label">SSH 端口：</label>
               <input
                 className="input mono"
@@ -516,22 +639,68 @@ export const ServerDashboard: React.FC<ServerDashboardProps> = ({
                 type="number"
                 style={{ width: 92 }}
                 value={quicUdpPort}
-                onChange={(e) => setQuicUdpPort(Number(e.target.value) || 53623)}
+                onChange={(e) => handleQuicPortChange(Number(e.target.value) || 53623)}
                 disabled={busy || !enableQuic}
               />
               <span style={{ fontSize: 13 }}>)</span>
             </div>
 
+            {enableQuic && (
+              <div className="row-wrap" style={{ marginBottom: 10 }}>
+                <label className="checkbox-row">
+                  <input
+                    type="checkbox"
+                    checked={enablePortHopping}
+                    onChange={(e) => {
+                      const next = e.target.checked;
+                      setEnablePortHopping(next);
+                      if (next && !quicHopRange.trim()) {
+                        setQuicHopRange(buildDefaultQuicHopRange(quicUdpPort));
+                      }
+                    }}
+                    disabled={busy}
+                  />
+                  <span>开启 UDP 端口跳跃（推荐：防运营商单端口 QoS 限流）</span>
+                </label>
+                {enablePortHopping && (
+                  <>
+                    <input
+                      className="input mono"
+                      style={{ width: 148 }}
+                      value={quicHopRange}
+                      onChange={(e) => setQuicHopRange(e.target.value)}
+                      placeholder={buildDefaultQuicHopRange(quicUdpPort)}
+                      disabled={busy}
+                    />
+                    <span
+                      style={{
+                        fontSize: 12,
+                        color: hopPreview.valid ? 'var(--text-secondary)' : 'var(--danger)',
+                      }}
+                    >
+                      {hopPreview.valid
+                        ? `自动联动 ${hopPreview.count} 个 UDP 端口（全自动配置转发与防火墙）`
+                        : hopPreview.error}
+                    </span>
+                  </>
+                )}
+              </div>
+            )}
+
             <div className="row-wrap">
               <button
                 className={`btn ${step2Done ? '' : 'btn-primary'}`}
                 onClick={handleOneClickDeploy}
-                disabled={busy || !step1Done || step2Done}
+                disabled={busy || !step1Done || step2Done || (enableQuic && !hopPreview.valid)}
               >
                 {step2Done
                   ? '✓ 中转端已全部部署并优化就绪'
                   : busy
                   ? '正在全自动部署与调优中...'
+                  : sshHardened && enableQuic && !quicReady
+                  ? enablePortHopping
+                    ? '一键应用 QUIC 与 UDP 端口跳跃'
+                    : '一键应用 QUIC 配置'
                   : '一键全自动部署与优化'}
               </button>
               {step2Done && (
@@ -566,7 +735,8 @@ export const ServerDashboard: React.FC<ServerDashboardProps> = ({
               <strong className="mono">TCP {targetPort}</strong>
               {enableQuic ? (
                 <>
-                  {' '}与 <strong className="mono">UDP {quicUdpPort}</strong>
+                  {' '}与 <strong className="mono">UDP {desiredUdpDisplay}</strong>
+                  {enablePortHopping && hopPreview.valid && hopPreview.portSpec ? '（端口跳跃区间）' : ''}
                 </>
               ) : null}
               （来源 <code className="mono">0.0.0.0/0</code>，已强制仅密钥/强鉴权认证）。
@@ -581,7 +751,15 @@ export const ServerDashboard: React.FC<ServerDashboardProps> = ({
             <div className="step-title">
               一键复制配对码，发给设备 A 直接导入
               {quicReady && (
-                <StatusBadge variant="success" dot={false} label="自动附带 QUIC + SSH 指纹" />
+                <StatusBadge
+                  variant="success"
+                  dot={false}
+                  label={
+                    overview?.quicServer.portRange
+                      ? `自动附带 QUIC 端口跳跃 (${overview.quicServer.portRange})`
+                      : '自动附带 QUIC + SSH 指纹'
+                  }
+                />
               )}
             </div>
             <p className="step-desc">
