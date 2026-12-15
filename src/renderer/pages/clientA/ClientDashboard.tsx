@@ -359,7 +359,7 @@ export const ClientDashboard: React.FC<ClientDashboardProps> = ({
         <div>
           <h1 className="page-title">隧道控制台</h1>
           <p className="page-desc">
-            支持 QUIC (Hysteria 2) 跨国弱网加速与 OpenSSH 多隧道并行池，UDP 受阻时自动无缝回退
+            支持 QUIC (Hysteria 2) 与 OpenSSH 多隧道连接池，可在 QUIC 连接失败时自动回退
           </p>
         </div>
       </div>

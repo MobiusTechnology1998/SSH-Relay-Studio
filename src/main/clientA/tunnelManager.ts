@@ -515,8 +515,9 @@ class TunnelManager {
     if (isFallback && node.engine === 'hysteria2') {
       logger.info(
         'tunnel',
-        `[QUIC 回退] 已开启后台静默探活：每 ${Math.round(QUIC_RECOVERY_INTERVAL_MS / 60_000)} 分钟检测一次 QUIC/UDP 恢复情况，恢复后自动切回高速 QUIC 引擎。`
+        `[QUIC 回退] 每 ${Math.round(QUIC_RECOVERY_INTERVAL_MS / 60_000)} 分钟检测一次，连续两次成功且本地连接空闲时切回 QUIC。`
       );
+      let successes = 0;
       this.quicRecoveryTimer = setInterval(async () => {
         if (
           !this.desiredRunning ||
@@ -535,13 +536,20 @@ class TunnelManager {
             this.customHysteriaPath,
             15_000
           );
+          successes = recovered ? successes + 1 : 0;
           if (
-            recovered &&
+            successes >= 2 &&
             this.desiredRunning &&
             !this.runningQuicMode &&
             epoch === this.sessionEpoch &&
             this.activeNode
           ) {
+            if (this.balancer.hasOpenSockets()) {
+              logger.info('tunnel', '[QUIC 自动恢复] 本地仍有连接，保留 OpenSSH，等待下次检测。');
+              return;
+            }
+            // Close the idle listener before yielding so new sockets cannot enter during stop().
+            void this.balancer.stop();
             logger.success(
               'tunnel',
               '[QUIC 自动恢复] 检测到设备 B QUIC/UDP 通道已恢复可用，正在从 OpenSSH 回退池自动切回 QUIC 加速引擎...'
@@ -549,7 +557,7 @@ class TunnelManager {
             void this.start(this.activeNode);
           }
         } finally {
-          this.quicRecoveryInFlight = false;
+          if (epoch === this.sessionEpoch) this.quicRecoveryInFlight = false;
         }
       }, QUIC_RECOVERY_INTERVAL_MS);
     }
@@ -1113,18 +1121,7 @@ class TunnelManager {
           w.nextRetryAt = null;
           this.spawnWorkerProcess(w, epoch, true);
         } else if (w.state === 'healthy' && w.child) {
-          const ok = await this.probeWorkerNow(w, epoch);
-          if (!ok && w.child && w.state === 'healthy') {
-            // Wake probe failed once: rebuild immediately instead of waiting for 2nd interval
-            logger.warn(
-              'tunnel',
-              `[通道 #${w.slotIndex + 1}] 休眠唤醒后已失效，立即重建...`
-            );
-            this.balancer.removeBackend(w.id);
-            w.reconnectCount = 0;
-            w.stderrBuffer = '系统休眠唤醒后连接失效';
-            await this.killChildProcess(w.child);
-          }
+          void this.probeWorkerNow(w, epoch);
         }
       }
     }, 1500);

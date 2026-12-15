@@ -225,6 +225,11 @@ export class LocalProxyBalancer {
     });
   }
 
+  // Include clients still negotiating a proxy connection, before backend assignment.
+  public hasOpenSockets(): boolean {
+    return this.openSockets.size > 0;
+  }
+
   public async stop(): Promise<void> {
     const srv = this.server;
     this.server = null;
