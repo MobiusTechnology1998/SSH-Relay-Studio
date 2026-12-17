@@ -655,7 +655,7 @@ export const ClientNodes: React.FC<ClientNodesProps> = ({
                           setEditing({ ...editing, healthCheckEnabled: e.target.checked })
                         }
                       />
-                      <span>启用端到端主动探活</span>
+                      <span>启用定期端到端探活（关闭后仍会在系统唤醒时检查）</span>
                     </label>
                   </div>
                   {editing.healthCheckEnabled !== false && (

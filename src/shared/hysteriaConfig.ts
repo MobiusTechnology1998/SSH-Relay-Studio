@@ -464,7 +464,7 @@ export function parseOpenSshVersion(output: string): OpenSshVersionInfo {
 export function diagnoseHysteriaError(stderr: string): string | null {
   const lower = stderr.toLowerCase();
   if (lower.includes('no recent network activity') || lower.includes('timeout')) {
-    return 'QUIC/UDP 握手超时：请检查设备 B 云安全组与 Windows 防火墙是否放行了 UDP 端口，或当前网络屏蔽了 UDP（已开启自动回退时将无缝切回 OpenSSH 通道）。';
+    return 'QUIC/UDP 握手超时，请检查设备 B 云安全组、Windows 防火墙和当前网络的 UDP 策略。启用自动回退后，连续连接失败时将切换至 OpenSSH。';
   }
   if (lower.includes('authentication failed') || lower.includes('401') || lower.includes('403')) {
     return 'QUIC 鉴权失败：请确认设备 A 与设备 B 的 QUIC 鉴权密钥及 Salamander 混淆密码一致（建议重新导出配对码）。';

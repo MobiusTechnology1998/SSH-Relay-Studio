@@ -1,3 +1,4 @@
+import { WakeCheck } from './wakeCheck';
 import { ChildProcess, spawn } from 'child_process';
 import { app } from 'electron';
 import fs from 'fs';
@@ -172,7 +173,7 @@ export class QuicTunnelEngine {
   private consecutiveStartupFailures = 0;
   private consecutiveHealthFailures = 0;
   private reconnectCount = 0;
-  private healthInFlight = false;
+  private readonly checks = new WakeCheck();
   private probeOnResume: (() => Promise<void>) | null = null;
   private lastLatencyMs: number | null = null;
   private prevBytesUp = 0;
@@ -217,7 +218,7 @@ export class QuicTunnelEngine {
       clearTimeout(this.resumeTimer);
       this.resumeTimer = null;
     }
-    this.healthInFlight = false;
+    this.checks.cancel();
   }
 
   private async killChild(child: ChildProcess | null): Promise<void> {
@@ -521,7 +522,6 @@ export class QuicTunnelEngine {
     internalPort: number,
     epoch: number
   ): void {
-    if (node.healthCheckEnabled === false) return;
     const intervalSec =
       typeof node.healthCheckIntervalSec === 'number' &&
       node.healthCheckIntervalSec >= 10 &&
@@ -529,81 +529,71 @@ export class QuicTunnelEngine {
         ? Math.round(node.healthCheckIntervalSec)
         : 25;
 
-    let previousDown = this.balancer.getStats().totalBytesDown;
-    const runProbe = async () => {
-      if (!this.desiredRunning || epoch !== this.sessionEpoch || this.child !== child || this.healthInFlight) {
-        return;
-      }
-      this.healthInFlight = true;
-      try {
-        // Measure genuine A<->B QUIC RTT even with fastOpen: true
-        const res = await probeQuicTunnelHealth(
-          node.mode,
-          internalPort,
-          node.sshPort,
-          HEALTH_PROBE_TIMEOUT_MS
-        );
-        if (!this.desiredRunning || epoch !== this.sessionEpoch || this.child !== child) return;
+    const runProbe = (wake = false) => this.checks.run(async current => {
+      if (!current() || !this.desiredRunning || epoch !== this.sessionEpoch || this.child !== child) return true;
+      // Measure genuine A<->B QUIC RTT even with fastOpen: true
+      const res = await probeQuicTunnelHealth(
+        node.mode,
+        internalPort,
+        node.sshPort,
+        HEALTH_PROBE_TIMEOUT_MS
+      );
+      if (!current() || !this.desiredRunning || epoch !== this.sessionEpoch || this.child !== child) return true;
 
-        const down = this.balancer.getStats().totalBytesDown;
-        const receiving = down > previousDown;
-        previousDown = down;
-        if (res.ok) {
-          this.consecutiveHealthFailures = 0;
-          this.lastLatencyMs = res.latencyMs;
-          this.balancer.upsertBackend({
-            id: 'quic-primary',
-            port: internalPort,
-            healthy: true,
-            latencyMs: res.latencyMs,
-          });
-          const stats = this.balancer.getStats();
-          this.callbacks.onStatusUpdate({
-            lastHealthCheckAt: Date.now(),
-            lastHealthLatencyMs: res.latencyMs,
-            workers: [
-              {
-                id: 'quic-primary',
-                slotIndex: 0,
-                internalPort,
-                pid: child.pid ?? null,
-                state: 'healthy',
-                latencyMs: res.latencyMs,
-                activeConnections: stats.activeConnections,
-                reconnectCount: this.reconnectCount,
-              },
-            ],
-          });
+      if (res.ok) {
+        this.consecutiveHealthFailures = 0;
+        this.lastLatencyMs = res.latencyMs;
+        this.balancer.upsertBackend({
+          id: 'quic-primary',
+          port: internalPort,
+          healthy: true,
+          latencyMs: res.latencyMs,
+        });
+        const stats = this.balancer.getStats();
+        this.callbacks.onStatusUpdate({
+          lastHealthCheckAt: Date.now(),
+          lastHealthLatencyMs: res.latencyMs,
+          workers: [
+            {
+              id: 'quic-primary',
+              slotIndex: 0,
+              internalPort,
+              pid: child.pid ?? null,
+              state: 'healthy',
+              latencyMs: res.latencyMs,
+              activeConnections: stats.activeConnections,
+              reconnectCount: this.reconnectCount,
+            },
+          ],
+        });
+      } else {
+        const stillListening = await isLocalPortListening(internalPort);
+        if (!current() || !this.desiredRunning || epoch !== this.sessionEpoch || this.child !== child) return true;
+        if (!stillListening && !wake) {
+          this.consecutiveHealthFailures = HEALTH_FAIL_THRESHOLD;
         } else {
-          const stillListening = await isLocalPortListening(internalPort);
-          if (!this.desiredRunning || epoch !== this.sessionEpoch || this.child !== child) return;
-          if (!stillListening) {
-            this.consecutiveHealthFailures = HEALTH_FAIL_THRESHOLD;
-          } else {
-            this.consecutiveHealthFailures += 1;
-          }
+          this.consecutiveHealthFailures += 1;
+        }
 
-          const threshold = stillListening && receiving ? HEALTH_FAIL_THRESHOLD + 1 : HEALTH_FAIL_THRESHOLD;
+        logger.warn(
+          'tunnel',
+          `[QUIC] 端到端探活失败 (${this.consecutiveHealthFailures}/${HEALTH_FAIL_THRESHOLD}): ${res.detail}`
+        );
+
+        if (this.consecutiveHealthFailures >= HEALTH_FAIL_THRESHOLD) {
           logger.warn(
             'tunnel',
-            `[QUIC] 端到端探活失败 (${this.consecutiveHealthFailures}/${threshold}): ${res.detail}${threshold > HEALTH_FAIL_THRESHOLD ? '，期间仍有下行数据，增加一次确认' : ''}`
+            `[QUIC] 连续 ${this.consecutiveHealthFailures} 次端到端探活失败（${res.detail}），判定 QUIC 通道假死，主动重建...`
           );
-
-          if (this.consecutiveHealthFailures >= threshold) {
-            logger.warn(
-              'tunnel',
-              `[QUIC] 连续 ${this.consecutiveHealthFailures} 次端到端探活失败（${res.detail}），判定 QUIC 通道假死，主动重建...`
-            );
-            this.lastOutput = res.detail || 'QUIC 通道连续探活失败';
-            await this.killChild(child);
-          }
+          this.lastOutput = res.detail || 'QUIC 通道连续探活失败';
+          await this.killChild(child);
         }
-      } finally {
-        if (epoch === this.sessionEpoch && this.child === child) this.healthInFlight = false;
       }
-    };
+      return res.ok || this.consecutiveHealthFailures >= HEALTH_FAIL_THRESHOLD;
+    }, wake);
 
-    this.probeOnResume = runProbe;
+    this.probeOnResume = () => runProbe(true);
+    if (node.healthCheckEnabled === false) return;
     // Run initial RTT measurement promptly (500ms) so UI shows real latency immediately
     this.initialProbeTimer = setTimeout(() => {
       this.initialProbeTimer = null;
@@ -657,17 +647,22 @@ export class QuicTunnelEngine {
       workers: [],
     });
 
-    this.reconnectTimer = setTimeout(async () => {
+    this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
-      if (!this.desiredRunning || epoch !== this.sessionEpoch) return;
-      const bin = await inspectHysteriaBinary('clientA', this.customBinaryPath);
-      if (!bin.installed) {
-        await this.balancer.stop();
-        this.callbacks.onFallbackToSsh('Hysteria 2 二进制缺失');
-        return;
-      }
-      this.spawnClient(bin.path, epoch, true);
+      void this.retryClient(epoch);
     }, delayMs);
+  }
+
+  private async retryClient(epoch: number): Promise<void> {
+    if (!this.desiredRunning || epoch !== this.sessionEpoch || this.child) return;
+    const bin = await inspectHysteriaBinary('clientA', this.customBinaryPath);
+    if (!this.desiredRunning || epoch !== this.sessionEpoch || this.child) return;
+    if (!bin.installed) {
+      await this.balancer.stop();
+      if (epoch === this.sessionEpoch) this.callbacks.onFallbackToSsh('Hysteria 2 二进制缺失');
+      return;
+    }
+    this.spawnClient(bin.path, epoch, true);
   }
 
   public handleSystemResume(): void {
@@ -677,12 +672,21 @@ export class QuicTunnelEngine {
     this.lastResumeAt = now;
 
     const epoch = this.sessionEpoch;
-    logger.info('tunnel', '[QUIC] 系统唤醒，按当前健康检查设置校验通道。');
+    logger.info('tunnel', '[QUIC] 系统唤醒，准备校验通道或提前重连。');
+    if (this.probeOnResume) this.checks.pauseUntilWake();
     if (this.resumeTimer) clearTimeout(this.resumeTimer);
     this.resumeTimer = setTimeout(async () => {
       this.resumeTimer = null;
       if (!this.desiredRunning || epoch !== this.sessionEpoch) return;
-      // Existing startup and reconnect timers own any pending connection attempt.
+      if (!this.child && this.reconnectTimer) {
+        clearTimeout(this.reconnectTimer);
+        this.reconnectTimer = null;
+        this.reconnectCount = 0;
+        this.consecutiveStartupFailures = 0;
+        await this.retryClient(epoch);
+        return;
+      }
+      this.consecutiveHealthFailures = 0;
       await this.probeOnResume?.();
     }, 1500);
   }

@@ -1,3 +1,4 @@
+import { WakeCheck } from './wakeCheck';
 import { ChildProcess, spawn } from 'child_process';
 import os from 'os';
 import path from 'path';
@@ -49,7 +50,7 @@ interface PoolWorker {
   reconnectCount: number;
   nextRetryAt: number | null;
   consecutiveHealthFailures: number;
-  healthCheckInFlight: boolean;
+  checks: WakeCheck;
   stderrBuffer: string;
   isRotationCandidate: boolean;
   replacingWorkerId: string | null;
@@ -135,7 +136,7 @@ class TunnelManager {
         if (!node || !this.runningQuicMode) return;
         logger.warn(
           'tunnel',
-          `QUIC 引擎不可用（${reason}），正在自动无缝切换至 OpenSSH 多隧道连接池...`
+          `QUIC 引擎不可用（${reason}），正在切换至 OpenSSH 多隧道连接池...`
         );
         this.runningQuicMode = false;
         void this.startOpenSshPool(node, true);
@@ -209,7 +210,7 @@ class TunnelManager {
       clearInterval(w.drainTimer);
       w.drainTimer = null;
     }
-    w.healthCheckInFlight = false;
+    w.checks.cancel();
   }
 
   private clearGlobalTimers(): void {
@@ -549,12 +550,13 @@ class TunnelManager {
               return;
             }
             // Close the idle listener before yielding so new sockets cannot enter during stop().
-            void this.balancer.stop();
+            await this.balancer.stop();
+            if (epoch !== this.sessionEpoch || !this.desiredRunning || this.runningQuicMode || this.activeNode !== targetNode) return;
             logger.success(
               'tunnel',
               '[QUIC 自动恢复] 检测到设备 B QUIC/UDP 通道已恢复可用，正在从 OpenSSH 回退池自动切回 QUIC 加速引擎...'
             );
-            void this.start(this.activeNode);
+            await this.start(targetNode);
           }
         } finally {
           if (epoch === this.sessionEpoch) this.quicRecoveryInFlight = false;
@@ -600,7 +602,7 @@ class TunnelManager {
       reconnectCount: priorReconnectCount,
       nextRetryAt: null,
       consecutiveHealthFailures: 0,
-      healthCheckInFlight: false,
+      checks: new WakeCheck(),
       stderrBuffer: '',
       isRotationCandidate: Boolean(replacingWorkerId),
       replacingWorkerId,
@@ -826,7 +828,7 @@ class TunnelManager {
     }, intervalSec * 1000);
   }
 
-  private async probeWorkerNow(worker: PoolWorker, epoch: number): Promise<boolean> {
+  private async probeWorkerNow(worker: PoolWorker, epoch: number, wake = false): Promise<void> {
     const node = this.activeNode;
     const child = worker.child;
     if (
@@ -834,14 +836,12 @@ class TunnelManager {
       !child ||
       !this.desiredRunning ||
       epoch !== this.sessionEpoch ||
-      worker.state !== 'healthy' ||
-      worker.healthCheckInFlight
+      worker.state !== 'healthy'
     ) {
-      return true;
+      return;
     }
 
-    worker.healthCheckInFlight = true;
-    try {
+    await worker.checks.run(async current => {
       const res = await probeTunnelHealth(
         node.mode,
         worker.internalPort,
@@ -849,6 +849,7 @@ class TunnelManager {
         HEALTH_PROBE_TIMEOUT_MS
       );
       if (
+        !current() ||
         !this.desiredRunning ||
         epoch !== this.sessionEpoch ||
         worker.child !== child ||
@@ -885,10 +886,8 @@ class TunnelManager {
         worker.stderrBuffer = '端到端健康探活连续失败（隧道假死）';
         await this.killChildProcess(child);
       }
-      return false;
-    } finally {
-      worker.healthCheckInFlight = false;
-    }
+      return worker.consecutiveHealthFailures >= HEALTH_FAIL_THRESHOLD;
+    }, wake);
   }
 
   private handleWorkerUnexpectedExit(worker: PoolWorker, epoch: number, reason: string): void {
@@ -1104,12 +1103,15 @@ class TunnelManager {
 
     const epoch = this.sessionEpoch;
     logger.info('tunnel', '检测到系统休眠唤醒，正在快速校验所有连接池通道...');
+    for (const worker of this.workers.values()) {
+      if (worker.state === 'healthy' && worker.child) worker.checks.pauseUntilWake();
+    }
 
     if (this.resumeProbeTimer) {
       clearTimeout(this.resumeProbeTimer);
     }
 
-    this.resumeProbeTimer = setTimeout(async () => {
+    this.resumeProbeTimer = setTimeout(() => {
       this.resumeProbeTimer = null;
       if (!this.desiredRunning || epoch !== this.sessionEpoch) return;
 
@@ -1121,7 +1123,8 @@ class TunnelManager {
           w.nextRetryAt = null;
           this.spawnWorkerProcess(w, epoch, true);
         } else if (w.state === 'healthy' && w.child) {
-          void this.probeWorkerNow(w, epoch);
+          w.consecutiveHealthFailures = 0;
+          void this.probeWorkerNow(w, epoch, true);
         }
       }
     }, 1500);
