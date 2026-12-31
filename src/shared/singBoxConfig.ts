@@ -52,6 +52,13 @@ const CHATGPT_HOSTS = [
   'platform.openai.com', 'cdn.oaistatic.com', 'persistent.oaistatic.com',
   'files.oaiusercontent.com', 'cdn.openai.com', 'challenges.cloudflare.com',
 ];
+// Drive viewer, sign-in, document preview, API and download endpoints.
+// Never infer the destination from an IP or rewrite arbitrary Google domains.
+const DRIVE_HOSTS = [
+  'drive.google.com', 'accounts.google.com', 'docs.google.com',
+  'drive.googleapis.com', 'drive.usercontent.google.com', 'drive.googleusercontent.com',
+];
+const CHATGPT_AND_DRIVE_HOSTS = [...CHATGPT_HOSTS, ...DRIVE_HOSTS];
 
 export const BUILTIN_PROCESS_TUN_PRESETS: ProcessTunPreset[] = [
   ...PROXY_TARGETS.map(target => ({
@@ -508,8 +515,13 @@ export function buildSingBoxTunConfig(
     dnsRules.push({ ...sharedDns, action: 'route', server: 'dns-remote' });
   }
 
-  if (antigravityRouting) {
-    const sharedDns = { process_name: ['svchost.exe', 'System'], domain: ANTIGRAVITY_HOSTS };
+  const driveRouting = chatGptRouting || chromeRouting;
+  if (antigravityRouting || driveRouting) {
+    const domain = [...new Set([
+      ...(antigravityRouting ? ANTIGRAVITY_HOSTS : []),
+      ...(driveRouting ? DRIVE_HOSTS : []),
+    ])];
+    const sharedDns = { process_name: ['svchost.exe', 'System'], domain };
     if (!enableIpv6Tun) dnsRules.push({ ...sharedDns, query_type: ['AAAA'], action: 'predefined', rcode: 'NOERROR' });
     dnsRules.push({ ...sharedDns, action: 'route', server: 'dns-remote' });
   }
@@ -588,9 +600,9 @@ export function buildSingBoxTunConfig(
 
   // Prefer the explicit Codex tag even for an executable in the ChatGPT Store directory.
   if (codexRouting) addDomainRouting('codex-relay', codexMatchers);
-  if (chatGptRouting) addDomainRouting('chatgpt-relay', chatGptMatchers);
+  if (chatGptRouting) addDomainRouting('chatgpt-relay', chatGptMatchers, CHATGPT_AND_DRIVE_HOSTS);
   if (edgeRouting) addDomainRouting('edge-relay', edgeMatchers);
-  if (chromeRouting) addDomainRouting('chrome-relay', chromeMatchers);
+  if (chromeRouting) addDomainRouting('chrome-relay', chromeMatchers, CHATGPT_AND_DRIVE_HOSTS);
   if (antigravityRouting) addDomainRouting('antigravity-relay', antigravityMatchers, ANTIGRAVITY_HOSTS);
   if (childrenFile) {
     const hosts = [
