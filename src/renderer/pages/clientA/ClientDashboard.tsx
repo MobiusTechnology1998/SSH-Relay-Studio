@@ -12,7 +12,6 @@ import type {
   KeyPairInfo,
   NodeProfile,
   ProcessTunStatus,
-  ProxiedAppProfile,
   TunnelStatus,
 } from '../../../shared/types';
 import {
@@ -20,7 +19,6 @@ import {
   IconCopy,
   IconGlobe,
   IconKey,
-  IconLaptop,
   IconPower,
   IconRefresh,
   IconShield,
@@ -78,7 +76,6 @@ export const ClientDashboard: React.FC<ClientDashboardProps> = ({
   onNavigate,
 }) => {
   const [busy, setBusy] = useState(false);
-  const [tunBusy, setTunBusy] = useState(false);
   const [quicInstallBusy, setQuicInstallBusy] = useState(false);
   const [keyInfo, setKeyInfo] = useState<KeyPairInfo | null>(null);
   const [pairingInput, setPairingInput] = useState('');
@@ -187,39 +184,6 @@ export const ClientDashboard: React.FC<ClientDashboardProps> = ({
     }
     const res = await window.relayApi.launchProxyBrowser(activeNode, settings.browser);
     onNotify(res.ok ? 'success' : 'error', res.message);
-  };
-
-  const handleLaunchProxiedApp = async (item: ProxiedAppProfile) => {
-    if (!activeNode) {
-      onNotify('warn', '请先选择中转节点');
-      return;
-    }
-    const res = await window.relayApi.launchProxiedApp(item, activeNode);
-    onNotify(res.ok ? 'success' : 'error', res.message);
-  };
-
-  const handleQuickToggleTun = async () => {
-    const active = processTunStatus.state === 'running' || processTunStatus.state === 'starting';
-    if (!active && (!envInfo?.singBoxClient?.installed || (envInfo?.isWindows && !envInfo.isAdmin))) {
-      onNavigate('processTun');
-      return;
-    }
-    setTunBusy(true);
-    try {
-      if (active) {
-        const res = await window.relayApi.stopProcessTun();
-        onNotify(res.ok ? 'info' : 'error', res.message);
-      } else {
-        if (!activeNode) {
-          onNotify('warn', '请先选择并连接中转节点');
-          return;
-        }
-        const res = await window.relayApi.startProcessTun(activeNode.id);
-        onNotify(res.ok ? 'success' : 'error', res.message);
-      }
-    } finally {
-      setTunBusy(false);
-    }
   };
 
   const handleKillOrphans = async () => {
@@ -358,9 +322,6 @@ export const ClientDashboard: React.FC<ClientDashboardProps> = ({
       <div className="page-header">
         <div>
           <h1 className="page-title">隧道控制台</h1>
-          <p className="page-desc">
-            支持 QUIC (Hysteria 2) 跨国弱网加速与 OpenSSH 多隧道并行池，UDP 受阻时自动无缝回退
-          </p>
         </div>
       </div>
 
@@ -482,7 +443,7 @@ export const ClientDashboard: React.FC<ClientDashboardProps> = ({
               <button
                 className="btn btn-lg"
                 onClick={handleLaunchBrowser}
-                disabled={!activeNode}
+                disabled={!activeNode || tunnelStatus.state !== 'connected'}
                 title="打开独立用户数据目录的全站代理浏览器窗口"
               >
                 <IconGlobe size={16} />
@@ -630,94 +591,14 @@ export const ClientDashboard: React.FC<ClientDashboardProps> = ({
             </div>
           </div>
 
-          {/* Quick Per-Process Split-TUN (sing-box) Strip */}
-          <div className="card stack-sm" style={{ padding: '14px 18px' }}>
-            <div className="row-between" style={{ flexWrap: 'wrap', gap: 8 }}>
-              <div className="row-wrap" style={{ gap: 8 }}>
-                <IconShield size={16} />
-                <strong style={{ fontSize: 13.8 }}>进程级透明代理（sing-box 分应用 TUN）</strong>
-                <StatusBadge
-                  variant={
-                    processTunStatus.state === 'running'
-                      ? 'success'
-                      : processTunStatus.state === 'starting'
-                      ? 'warn'
-                      : processTunStatus.state === 'error'
-                      ? 'danger'
-                      : 'neutral'
-                  }
-                  label={
-                    processTunStatus.state === 'running'
-                      ? `运行中 · ${processTunStatus.activeRuleCount} 条规则`
-                      : processTunStatus.state === 'starting'
-                      ? '启动中'
-                      : processTunStatus.state === 'error'
-                      ? '异常'
-                      : '未开启'
-                  }
-                />
-                <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-                  免系统代理，仅接管已勾选程序及全部子进程（如 Antigravity / gdrive），其余软件全直连
-                </span>
-              </div>
-              <div className="row-wrap" style={{ gap: 6 }}>
-                <button
-                  className={`btn btn-sm ${
-                    processTunStatus.state === 'running' || processTunStatus.state === 'starting'
-                      ? 'btn-danger'
-                      : 'btn-primary'
-                  }`}
-                  onClick={handleQuickToggleTun}
-                  disabled={tunBusy || (tunnelStatus.state !== 'connected' && processTunStatus.state === 'stopped')}
-                >
-                  {tunBusy
-                    ? '处理中...'
-                    : processTunStatus.state === 'running' || processTunStatus.state === 'starting'
-                    ? '停止透明代理'
-                    : !envInfo?.singBoxClient?.installed || (envInfo?.isWindows && !envInfo.isAdmin)
-                    ? '去配置开启'
-                    : '一键开启'}
-                </button>
-                <button className="btn btn-sm" onClick={() => onNavigate('processTun')}>
-                  管理规则与指引
-                </button>
-              </div>
+          <div className="card row-between">
+            <strong>代理中心</strong>
+            <div className="row-wrap">
+              {processTunStatus.state === 'running' &&
+                <StatusBadge variant="success" label={processTunStatus.scope === 'system' ? '系统全局' : '自动捕获 · ' + processTunStatus.activeRuleCount + ' 条规则'} />}
+              <button className="btn btn-sm" onClick={() => onNavigate('processTun')}>选择模式与应用 →</button>
             </div>
           </div>
-
-          {/* Quick Isolated Per-App Proxy Launcher Strip */}
-          <div className="card stack-sm" style={{ padding: '14px 18px' }}>
-            <div className="row-between">
-              <div className="row-wrap" style={{ gap: 8 }}>
-                <IconLaptop size={16} />
-                <strong style={{ fontSize: 13.8 }}>定向代理启动指定应用</strong>
-                <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-                  仅该进程走本地代理，系统与其他软件不受影响
-                </span>
-              </div>
-              <button className="btn btn-sm" onClick={() => onNavigate('tools')}>
-                {(settings.proxiedApps ?? []).length > 0 ? '管理应用' : '+ 添加指定应用'}
-              </button>
-            </div>
-            {(settings.proxiedApps ?? []).length > 0 && (
-              <div className="row-wrap" style={{ gap: 8 }}>
-                {(settings.proxiedApps ?? []).map((item) => (
-                  <button
-                    key={item.id}
-                    type="button"
-                    className="btn btn-sm"
-                    onClick={() => handleLaunchProxiedApp(item)}
-                    disabled={!activeNode}
-                    title={`以独立代理环境启动 ${item.exePath}`}
-                  >
-                    <IconLaptop size={13} />
-                    {item.name}
-                  </button>
-                ))}
-              </div>
-            )}
-          </div>
-
           {/* Per-worker Multi-Tunnel Pool Telemetry */}
           {tunnelStatus.workers.length > 0 && (
             <div className="card stack-sm">

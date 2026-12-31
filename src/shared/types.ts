@@ -69,23 +69,41 @@ export interface DetectedDesktopApp {
   suggestedMode: ProxiedAppLaunchMode;
 }
 
+export type ProcessTunTarget = Pick<NodeProfile, 'mode' | 'localPort' | 'engine'> & {
+  host?: string; // Omitted when previewing without a configured node.
+};
+
+export interface RelatedApp {
+  name: string;
+  path: string;
+  listener: boolean;
+  descendant: boolean;
+}
+
 export interface ProcessTunRule {
   id: string;
   name: string;
   enabled: boolean;
   /** Executable basenames to intercept, e.g. ["Antigravity.exe", "gdrive.exe"] */
   processNames: string[];
-  /** Folder paths whose executables (and child processes) will be intercepted */
+  /** Folder paths whose executables will be intercepted, regardless of their parents */
   directoryPaths: string[];
   /** Optional advanced Go RE2 regex patterns matched against full process path */
   pathRegexes: string[];
   description?: string;
   presetId?: string;
+  /** When unset, only built-in target executables start child discovery. */
+  followChildren?: boolean;
 }
 
 export type ProcessTunDnsStrategy = 'prefer_ipv4' | 'ipv4_only' | 'prefer_ipv6';
 
+export type CaptureScope = 'selected' | 'system';
+
 export interface ProcessTunPrefs {
+  /** Set at activation. Never replace the user's per-app selections. */
+  scope?: CaptureScope;
+  entryPaths?: Record<string, string>;
   rules: ProcessTunRule[];
   dnsStrategy: ProcessTunDnsStrategy;
   blockQuicOnSsh: boolean;
@@ -95,7 +113,16 @@ export interface ProcessTunPrefs {
 
 export type ProcessTunState = 'stopped' | 'starting' | 'running' | 'error';
 
+export interface ChildDiscoveryStatus {
+  state: 'starting' | 'watching' | 'polling' | 'retrying' | 'error';
+  entries: string[];
+  children: string[];
+}
+
 export interface ProcessTunStatus {
+  scope?: CaptureScope;
+  discovery?: ChildDiscoveryStatus;
+  appliedFingerprint?: string;
   state: ProcessTunState;
   pid: number | null;
   startedAt: number | null;

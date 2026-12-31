@@ -6,6 +6,7 @@ import type {
   AuthorizedKeysState,
   BinaryStatusInfo,
   BrowserPrefs,
+  CaptureScope,
   DetectedBrowser,
   DetectedDesktopApp,
   DiagnosticsResult,
@@ -15,6 +16,8 @@ import type {
   LogEntry,
   NodeProfile,
   ProcessTunPrefs,
+  RelatedApp,
+  ProcessTunTarget,
   ProcessTunStatus,
   ProxiedAppProfile,
   QuicServerConfigInput,
@@ -55,12 +58,15 @@ export interface RelayApi {
   onTunnelStatus: (cb: (status: TunnelStatus) => void) => () => void;
 
   // Client A: Per-Process Split-TUN (sing-box)
+  discoverRelatedApps: () => Promise<ActionResult<RelatedApp[]>>;
+  inspectLogin: () => Promise<ActionResult>;
   getProcessTunStatus: () => Promise<ProcessTunStatus>;
-  startProcessTun: (nodeId?: string) => Promise<ActionResult<ProcessTunStatus>>;
+  launchEntry: (id: string) => Promise<ActionResult>;
+  startProcessTun: (nodeId?: string, scope?: CaptureScope) => Promise<ActionResult<ProcessTunStatus>>;
   stopProcessTun: () => Promise<ActionResult<ProcessTunStatus>>;
-  reloadProcessTun: (nodeId?: string) => Promise<ActionResult<ProcessTunStatus>>;
+  reloadProcessTun: (nodeId?: string, scope?: CaptureScope) => Promise<ActionResult<ProcessTunStatus>>;
   previewProcessTunConfig: (
-    node: Pick<NodeProfile, 'mode' | 'localPort' | 'engine'>,
+    node: ProcessTunTarget,
     prefs?: ProcessTunPrefs
   ) => Promise<ActionResult<string>>;
   onProcessTunStatus: (cb: (status: ProcessTunStatus) => void) => () => void;
@@ -157,10 +163,13 @@ const api: RelayApi = {
     return () => ipcRenderer.removeListener('clientA:tunnelStatus', handler);
   },
 
+  discoverRelatedApps: () => ipcRenderer.invoke('clientA:discoverRelatedApps'),
+  inspectLogin: () => ipcRenderer.invoke('clientA:inspectLogin'),
   getProcessTunStatus: () => ipcRenderer.invoke('clientA:getProcessTunStatus'),
-  startProcessTun: (nodeId) => ipcRenderer.invoke('clientA:startProcessTun', nodeId),
+  launchEntry: (id) => ipcRenderer.invoke('clientA:launchEntry', id),
+  startProcessTun: (nodeId, scope) => ipcRenderer.invoke('clientA:startProcessTun', nodeId, scope),
   stopProcessTun: () => ipcRenderer.invoke('clientA:stopProcessTun'),
-  reloadProcessTun: (nodeId) => ipcRenderer.invoke('clientA:reloadProcessTun', nodeId),
+  reloadProcessTun: (nodeId, scope) => ipcRenderer.invoke('clientA:reloadProcessTun', nodeId, scope),
   previewProcessTunConfig: (node, prefs) =>
     ipcRenderer.invoke('clientA:previewProcessTunConfig', node, prefs),
   onProcessTunStatus: (cb) => {

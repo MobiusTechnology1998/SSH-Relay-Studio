@@ -207,8 +207,12 @@ export function parseHysteriaLogLine(
       lowerMsg.includes('failed') ||
       Boolean(errField);
 
+    // Keep the original SOCKS destination distinct from the IP in a dial error.
+    const target = typeof fields?.reqAddr === 'string' && /^[a-z0-9._:[\]%-]+:\d+$/i.test(fields.reqAddr)
+      ? ' ' + fields.reqAddr
+      : '';
     const detail = errField
-      ? `${msg}: ${errField}`
+      ? `${msg}${target}: ${errField}`
       : fields
         ? `${msg} ${JSON.stringify(fields)}`
         : msg;

@@ -1149,3 +1149,86 @@ textarea {
   color: var(--danger);
 }
 
+
+/* Proxy center */
+.proxy-modes {
+  display: flex;
+  padding: 4px;
+  background: #e6ecf4;
+  border-radius: 11px;
+  align-self: flex-start;
+}
+.proxy-modes button {
+  cursor: pointer;
+  padding: 9px 22px;
+  color: var(--text-secondary);
+  font: inherit;
+  font-weight: 600;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+}
+.proxy-modes button:hover { color: var(--accent); }
+.proxy-modes button[aria-pressed=true] {
+  color: var(--accent);
+  background: var(--bg-surface);
+  box-shadow: 0 1px 4px #142c511c;
+}
+.proxy-control { flex-wrap: wrap; padding-bottom: 6px; }
+.proxy-control strong { font-size: 16px; }
+.proxy-control small, .proxy-row small, .card > small {
+  display: block;
+  color: var(--text-muted);
+  margin-top: 3px;
+  overflow-wrap: anywhere;
+  font-size: 12.5px;
+}
+.proxy-list { border-top: 1px solid var(--border-subtle); }
+.proxy-row {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 13px 2px;
+}
+.proxy-row + .proxy-row { border-top: 1px solid var(--border-subtle); }
+.proxy-row > div:first-of-type { min-width: 0; flex: 1; }
+.proxy-icon {
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  border-radius: 11px;
+  background: #e6ecf4;
+  font-size: 17px;
+  font-weight: 700;
+}
+.proxy-chatgpt { background: #d8f5ea; color: #047857; }
+.proxy-antigravity { background: #eee7ff; color: #6939c9; }
+.proxy-edge { background: #dff3fd; color: #006c99; }
+.proxy-chrome { background: #ffe9de; color: #b4461f; }
+.proxy-switch {
+  width: 40px;
+  padding: 3px;
+  background: #94a3b8;
+  border: 0;
+  border-radius: 20px;
+  cursor: pointer;
+}
+.proxy-switch::after {
+  display: block;
+  content: '';
+  width: 17px;
+  height: 17px;
+  background: white;
+  border-radius: 50%;
+  transition: transform .15s ease;
+}
+.proxy-switch[aria-checked=true] { background: var(--accent); }
+.proxy-switch[aria-checked=true]::after { transform: translateX(17px); }
+.proxy-switch:disabled { opacity: .6; cursor: wait; }
+.proxy-discovery { color: var(--accent); font-size: 13px; }
+.proxy-details > summary { font-weight: 600; cursor: pointer; color: var(--text-secondary); }
+.proxy-details > summary:hover { color: var(--accent); }
+.proxy-details[open] > summary { margin-bottom: 12px; }
+.card.proxy-details { padding: 14px 20px; }
+.proxy-details > .card { padding: 0; border: none; box-shadow: none; }

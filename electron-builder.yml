@@ -2,6 +2,7 @@ appId: com.sshrelay.studio
 productName: SSH Relay Studio
 copyright: Copyright © 2026 SSH Relay Studio
 compression: normal
+afterAllArtifactBuild: ./scripts/build-upgrade.cjs
 electronLanguages:
   - zh-CN
   - en-US

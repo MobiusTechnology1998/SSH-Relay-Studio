@@ -13,6 +13,25 @@ import {
 import type { ProcessTunPrefs } from '../src/shared/types';
 
 describe('singBoxConfig', () => {
+  it.each([
+    ['203.0.113.8', false, '203.0.113.8/32'],
+    ['203.0.113.8', true, '203.0.113.8/32'],
+    ['[2001:db8::4]', true, '2001:db8::4/128'],
+    ['2001:db8::4', false, null],
+    ['example.org', false, null],
+    ['203.0.113.8/8', false, null],
+    ['999.0.0.1', false, null],
+  ] as const)('excludes only the literal relay address %s (dual stack %s)', (host, dualStack, expected) => {
+    const prefs = getDefaultProcessTunPrefs();
+    if (dualStack) prefs.dnsStrategy = 'prefer_ipv6';
+    const node = { mode: 'socks5', localPort: 1080, engine: 'hysteria2' } as const;
+    const baseline = JSON.parse(buildSingBoxTunConfig(node, prefs).configJson);
+    const built = buildSingBoxTunConfig({ ...node, host }, prefs);
+    expect(built.relayExclusion).toBe(expected);
+    if (expected) baseline.inbounds[0].route_exclude_address.push(expected);
+    expect(built.configObj).toEqual(baseline);
+  });
+
   it('normalizes process names and strips accidental paths or quotes', () => {
     expect(normalizeProcessName(' "C:\\Users\\a\\Antigravity.exe" ')).toBe('Antigravity.exe');
     expect(normalizeProcessName('gdrive.exe')).toBe('gdrive.exe');
@@ -81,7 +100,7 @@ describe('singBoxConfig', () => {
     expect(built.interfaceName).toBe(DEFAULT_PROCESS_TUN_INTERFACE);
     expect(built.activeRuleCount).toBe(1);
     expect(built.matchedProcessNames).toContain('Antigravity.exe');
-    expect(built.matchedProcessNames).toContain('gdrive.exe');
+    expect(built.matchedProcessNames).not.toContain('gdrive.exe');
 
     const cfg = built.configObj as {
       dns: {
@@ -130,7 +149,7 @@ describe('singBoxConfig', () => {
       server_port: 53,
       detour: 'relay-proxy',
     });
-    expect(cfg.dns.rules.length).toBe(4);
+    expect(cfg.dns.rules.length).toBe(6);
     expect(cfg.dns.rules[0]).toMatchObject({
       query_type: ['AAAA'],
       action: 'predefined',
@@ -146,10 +165,10 @@ describe('singBoxConfig', () => {
       server: 'dns-remote',
     });
 
-    // Route hijacks port 53 explicitly without global sniff, protects private/relay traffic, defaults to direct
+    // Only the selected application may trigger TLS sniffing.
     expect(cfg.route.auto_detect_interface).toBe(true);
     expect(cfg.route.final).toBe('direct');
-    expect(cfg.route.rules.some((r) => r.action === 'sniff')).toBe(false);
+    expect(cfg.route.rules.filter(r => r.action === 'sniff')).toEqual([expect.objectContaining({type: 'logical', mode: 'and'})]);
     expect(cfg.route.rules[0]).toEqual({ port: 53, action: 'hijack-dns' });
     expect(cfg.route.rules[1]).toEqual({ ip_is_private: true, action: 'route', outbound: 'direct' });
     expect(cfg.route.rules[2]).toEqual({
@@ -182,7 +201,7 @@ describe('singBoxConfig', () => {
     expect(cfg.inbounds[0].route_exclude_address).toContain('::1/128');
     expect(cfg.inbounds[0].route_exclude_address).toContain('fc00::/7');
     expect(cfg.dns.rules.some((r) => r.action === 'predefined')).toBe(false);
-    expect(cfg.dns.rules.length).toBe(2);
+    expect(cfg.dns.rules.length).toBe(3);
   });
 
   it('allows native UDP/QUIC when using Hysteria 2 engine and uses HTTP outbound in localForward mode', () => {

@@ -238,13 +238,11 @@ export const ClientTools: React.FC<ClientToolsProps> = ({
     <div className="stack-md">
       <div className="page-header">
         <div>
-          <h1 className="page-title">定向应用启动、代理浏览器与工具</h1>
-          <p className="page-desc">
-            指定拉起任意桌面应用独立走本地 HTTP + SOCKS5 混合代理（127.0.0.1:{proxyTarget.localPort}），系统与其他软件完全不受影响
-          </p>
+          <h1 className="page-title">工具与诊断</h1>
         </div>
       </div>
 
+<details className="card proxy-details"><summary>自定义应用启动器</summary>
       {/* Per-App Isolated Proxy Launcher Card */}
       <div className="card stack-sm">
         <div className="card-header" style={{ marginBottom: 4 }}>
@@ -338,10 +336,94 @@ export const ClientTools: React.FC<ClientToolsProps> = ({
         )}
 
         <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-          提示：Cursor、VS Code、Claude、Discord 等 Electron 应用若已在后台打开，请先完全退出原进程再从此处启动（或在编辑中勾选「独立用户数据目录」双开），以确保新进程吃上代理参数。
+          使用 ChatGPT 时可先关闭进程级代理，保持隧道连接，完全退出后台的 ChatGPT，再点击「代理启动」。若浏览器也超时，请运行下方链路诊断。
         </div>
       </div>
 
+</details>
+<details className="card proxy-details"><summary>连接诊断</summary>
+      {/* Diagnostics Card */}
+      <div className="card stack-sm">
+        <div className="card-header" style={{ marginBottom: 4 }}>
+          <div>
+            <h3 className="card-title">
+              <IconActivity size={17} />
+              一键链路自检与出口 IP 核验
+            </h3>
+            <p className="card-subtitle">
+              检测本地代理监听端口、经由隧道查询出口公网 IP（确认归属设备 B），并测试目标站点响应
+            </p>
+          </div>
+          <button className="btn btn-primary" onClick={handleRunDiagnostics} disabled={diagBusy}>
+            {diagBusy ? '正在诊断...' : '运行链路诊断'}
+          </button>
+        </div>
+
+        <div className="row-wrap">
+          <label className="field-label" style={{ marginRight: 6 }}>
+            目标检测地址：
+          </label>
+          <input
+            className="input mono"
+            style={{ maxWidth: 320 }}
+            value={diagTarget}
+            onChange={(e) => setDiagTarget(e.target.value)}
+          />
+        </div>
+
+        {diagResult && (
+          <div className="grid-3" style={{ marginTop: 8 }}>
+            <div className="metric-tile">
+              <div className="row-between">
+                <span className="metric-label">本地端口监听</span>
+                <StatusBadge
+                  variant={diagResult.localPortListening ? 'success' : 'danger'}
+                  label={diagResult.localPortListening ? '正常' : '未监听'}
+                />
+              </div>
+              <div className="metric-sub" style={{ marginTop: 8 }}>
+                {diagResult.localPortDetail}
+              </div>
+            </div>
+
+            <div className="metric-tile">
+              <div className="row-between">
+                <span className="metric-label">隧道出口公网 IP</span>
+                <StatusBadge
+                  variant={diagResult.exitIp ? 'success' : 'danger'}
+                  label={diagResult.exitIp ? '已获取' : '失败'}
+                />
+              </div>
+              <div className="metric-value" style={{ fontSize: 15, marginTop: 6 }}>
+                {diagResult.exitIp || '--'}
+              </div>
+              <div className="metric-sub">{diagResult.exitIpDetail}</div>
+            </div>
+
+            <div className="metric-tile">
+              <div className="row-between">
+                <span className="metric-label">目标站点连通性</span>
+                <StatusBadge
+                  variant={diagResult.targetSiteOk ? 'success' : 'danger'}
+                  label={
+                    diagResult.targetSiteLatencyMs
+                      ? `${diagResult.targetSiteLatencyMs}ms`
+                      : diagResult.targetSiteOk
+                      ? '可达'
+                      : '异常'
+                  }
+                />
+              </div>
+              <div className="metric-sub" style={{ marginTop: 8 }}>
+                {diagResult.targetSiteStatus}
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+
+</details>
+<details className="card proxy-details"><summary>隧道内核与版本</summary>
       {/* Transport Engines & Win32-OpenSSH Version Card */}
       <div className="card stack-sm">
         <div className="card-header" style={{ marginBottom: 4 }}>
@@ -443,86 +525,8 @@ export const ClientTools: React.FC<ClientToolsProps> = ({
         </div>
       </div>
 
-      {/* Diagnostics Card */}
-      <div className="card stack-sm">
-        <div className="card-header" style={{ marginBottom: 4 }}>
-          <div>
-            <h3 className="card-title">
-              <IconActivity size={17} />
-              一键链路自检与出口 IP 核验
-            </h3>
-            <p className="card-subtitle">
-              检测本地代理监听端口、经由隧道查询出口公网 IP（确认归属设备 B），并测试目标站点响应
-            </p>
-          </div>
-          <button className="btn btn-primary" onClick={handleRunDiagnostics} disabled={diagBusy}>
-            {diagBusy ? '正在诊断...' : '运行链路诊断'}
-          </button>
-        </div>
-
-        <div className="row-wrap">
-          <label className="field-label" style={{ marginRight: 6 }}>
-            目标检测地址：
-          </label>
-          <input
-            className="input mono"
-            style={{ maxWidth: 320 }}
-            value={diagTarget}
-            onChange={(e) => setDiagTarget(e.target.value)}
-          />
-        </div>
-
-        {diagResult && (
-          <div className="grid-3" style={{ marginTop: 8 }}>
-            <div className="metric-tile">
-              <div className="row-between">
-                <span className="metric-label">本地端口监听</span>
-                <StatusBadge
-                  variant={diagResult.localPortListening ? 'success' : 'danger'}
-                  label={diagResult.localPortListening ? '正常' : '未监听'}
-                />
-              </div>
-              <div className="metric-sub" style={{ marginTop: 8 }}>
-                {diagResult.localPortDetail}
-              </div>
-            </div>
-
-            <div className="metric-tile">
-              <div className="row-between">
-                <span className="metric-label">隧道出口公网 IP</span>
-                <StatusBadge
-                  variant={diagResult.exitIp ? 'success' : 'danger'}
-                  label={diagResult.exitIp ? '已获取' : '失败'}
-                />
-              </div>
-              <div className="metric-value" style={{ fontSize: 15, marginTop: 6 }}>
-                {diagResult.exitIp || '--'}
-              </div>
-              <div className="metric-sub">{diagResult.exitIpDetail}</div>
-            </div>
-
-            <div className="metric-tile">
-              <div className="row-between">
-                <span className="metric-label">目标站点连通性</span>
-                <StatusBadge
-                  variant={diagResult.targetSiteOk ? 'success' : 'danger'}
-                  label={
-                    diagResult.targetSiteLatencyMs
-                      ? `${diagResult.targetSiteLatencyMs}ms`
-                      : diagResult.targetSiteOk
-                      ? '可达'
-                      : '异常'
-                  }
-                />
-              </div>
-              <div className="metric-sub" style={{ marginTop: 8 }}>
-                {diagResult.targetSiteStatus}
-              </div>
-            </div>
-          </div>
-        )}
-      </div>
-
+</details>
+<details className="card proxy-details"><summary>旧版代理浏览器设置</summary>
       {/* Browser Launcher Settings */}
       <div className="card stack-sm">
         <div className="card-header" style={{ marginBottom: 4 }}>
@@ -647,6 +651,8 @@ export const ClientTools: React.FC<ClientToolsProps> = ({
         </label>
       </div>
 
+</details>
+<details className="card proxy-details"><summary>终端与 API 代理命令</summary>
       {/* Terminal / API Proxy Snippets */}
       <details className="advanced-drawer">
         <summary>
@@ -720,6 +726,7 @@ export const ClientTools: React.FC<ClientToolsProps> = ({
         </div>
       </details>
 
+</details>
       {/* Add / Edit Proxied App Modal */}
       <Modal
         open={Boolean(editingApp)}

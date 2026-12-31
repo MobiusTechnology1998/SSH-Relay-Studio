@@ -2,9 +2,16 @@ import React, { useMemo, useState } from 'react';
 import {
   BUILTIN_PROCESS_TUN_PRESETS,
   collectEffectiveProcessMatchers,
+  discoveryEntries,
+  isDefaultEntry,
+  tunFingerprint,
   createRuleFromPreset,
   DEFAULT_REMOTE_DNS_SERVER,
   normalizeProcessName,
+  relatedAppRule,
+  CHATGPT_STORE_PATH,
+  CODEX_STORE_PATH,
+  executablePattern,
   splitRuleTokens,
   type ProcessTunPreset,
 } from '../../../shared/singBoxConfig';
@@ -15,17 +22,17 @@ import type {
   ProcessTunDnsStrategy,
   ProcessTunRule,
   ProcessTunStatus,
+  RelatedApp,
   ProxiedAppProfile,
   TunnelStatus,
 } from '../../../shared/types';
 import {
   IconCheck,
   IconCopy,
-  IconPower,
-  IconRefresh,
-  IconShield,
   IconWrench,
 } from '../../components/Icons';
+import { ProxyTargets } from './ProxyTargets';
+import { PROXY_TARGETS, targetRule } from '../../../shared/proxyTargets';
 import { Modal } from '../../components/Modal';
 import { StatusBadge } from '../../components/StatusBadge';
 
@@ -51,12 +58,14 @@ interface RuleEditorDraft {
   directoryPathsText: string;
   pathRegexesText: string;
   presetId?: string;
+  followChildren?: boolean;
 }
 
 function createEmptyDraft(): RuleEditorDraft {
   return {
     id: `tun-rule-${Date.now()}`,
     isNew: true,
+    followChildren: true,
     name: '',
     description: '',
     enabled: true,
@@ -77,27 +86,17 @@ function ruleToDraft(rule: ProcessTunRule): RuleEditorDraft {
     directoryPathsText: (rule.directoryPaths ?? []).join('\n'),
     pathRegexesText: (rule.pathRegexes ?? []).join('\n'),
     presetId: rule.presetId,
+    followChildren: rule.followChildren,
   };
 }
 
-function computeRulesFingerprint(
-  rules: ProcessTunRule[],
-  dnsStrategy: ProcessTunDnsStrategy,
-  blockQuicOnSsh: boolean,
-  remoteDnsServer: string
-): string {
-  return JSON.stringify({
-    rules: rules.map((r) => ({
-      e: r.enabled,
-      p: r.processNames,
-      d: r.directoryPaths,
-      x: r.pathRegexes,
-    })),
-    dnsStrategy,
-    blockQuicOnSsh,
-    remoteDnsServer,
-  });
-}
+const discoveryLabels = {
+  starting: '正在检查已有进程',
+  watching: '监听中',
+  polling: '定期扫描中',
+  retrying: '监听中断，正在重试',
+  error: '更新异常，正在重试',
+};
 
 export const ClientProcessTun: React.FC<ClientProcessTunProps> = ({
   envInfo,
@@ -111,37 +110,60 @@ export const ClientProcessTun: React.FC<ClientProcessTunProps> = ({
   onNavigate,
 }) => {
   const [busy, setBusy] = useState(false);
+  const [discovering, setDiscovering] = useState(false);
+  const [related, setRelated] = useState<RelatedApp[]>([]);
+  const [discoveryMessage, setDiscoveryMessage] = useState('');
+  const handleDiscovery = async () => {
+    setDiscovering(true);
+    setRelated([]);
+    setDiscoveryMessage('');
+    try {
+      const result = await window.relayApi.discoverRelatedApps();
+      setRelated(result.data ?? []);
+      setDiscoveryMessage(result.message);
+    } catch {
+      setDiscoveryMessage('无法完成识别，请稍后重试。');
+    } finally {
+      setDiscovering(false);
+    }
+  };
+  const [checkingLogin, setCheckingLogin] = useState(false);
+  const [loginCheck, setLoginCheck] = useState<{ startedAt: number | null; message: string } | null>(null);
+  const handleLoginCheck = async () => {
+    setCheckingLogin(true);
+    const { startedAt } = processTunStatus;
+    try {
+      const { message } = await window.relayApi.inspectLogin();
+      setLoginCheck({ startedAt, message });
+    } catch {
+      setLoginCheck({ startedAt, message: '无法完成检查，请稍后重试。' });
+    } finally {
+      setCheckingLogin(false);
+    }
+  };
   const [binaryBusy, setBinaryBusy] = useState(false);
-  const [showGuide, setShowGuide] = useState(true);
+  const [view, setView] = useState<'selected' | 'system' | 'launch'>(processTunStatus.scope ?? 'selected');
+  const scope = view === 'system' ? 'system' : 'selected';
+  const launching = view === 'launch';
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [editingDraft, setEditingDraft] = useState<RuleEditorDraft | null>(null);
-  const [includeParentDirOnPickExe, setIncludeParentDirOnPickExe] = useState(true);
+  const [includeParentDirOnPickExe, setIncludeParentDirOnPickExe] = useState(false);
   const [showRegexField, setShowRegexField] = useState(false);
   const [previewJson, setPreviewJson] = useState<string | null>(null);
-  const [appliedFingerprint, setAppliedFingerprint] = useState<string | null>(null);
 
   const tunPrefs = settings.processTun;
   const rules = tunPrefs.rules ?? [];
 
   const effectiveMatchers = useMemo(() => collectEffectiveProcessMatchers(rules), [rules]);
-  const currentFingerprint = useMemo(
-    () =>
-      computeRulesFingerprint(
-        rules,
-        tunPrefs.dnsStrategy,
-        tunPrefs.blockQuicOnSsh,
-        tunPrefs.remoteDnsServer
-      ),
-    [rules, tunPrefs.dnsStrategy, tunPrefs.blockQuicOnSsh, tunPrefs.remoteDnsServer]
-  );
-
+  const { discovery } = processTunStatus;
+  const entries = discoveryEntries(rules);
   const isTunRunning =
     processTunStatus.state === 'running' || processTunStatus.state === 'starting';
   const isTunnelConnected = tunnelStatus.state === 'connected';
   const needsAdmin = Boolean(envInfo?.isWindows && !envInfo.isAdmin);
   const singBoxReady = Boolean(envInfo?.singBoxClient?.installed);
   const configPendingReload = Boolean(
-    isTunRunning && appliedFingerprint && appliedFingerprint !== currentFingerprint
+    processTunStatus.state === 'running' && processTunStatus.appliedFingerprint !== tunFingerprint({ ...tunPrefs, scope })
   );
 
   const proxyTarget = activeNode ?? {
@@ -211,16 +233,9 @@ export const ClientProcessTun: React.FC<ClientProcessTunProps> = ({
     try {
       if (isTunRunning) {
         const res = await window.relayApi.stopProcessTun();
-        if (res.ok) setAppliedFingerprint(null);
         onNotify(res.ok ? 'info' : 'error', res.message);
       } else {
-        if (!activeNode) {
-          onNotify('warn', '请先在「中转节点管理」添加一个节点并连接主隧道');
-          onNavigate('nodes');
-          return;
-        }
-        const res = await window.relayApi.startProcessTun(activeNode.id);
-        if (res.ok) setAppliedFingerprint(currentFingerprint);
+        const res = await window.relayApi.startProcessTun(tunnelStatus.nodeId ?? undefined, scope);
         onNotify(res.ok ? 'success' : 'error', res.message);
       }
     } finally {
@@ -229,11 +244,9 @@ export const ClientProcessTun: React.FC<ClientProcessTunProps> = ({
   };
 
   const handleReloadTun = async () => {
-    if (!activeNode) return;
     setBusy(true);
     try {
-      const res = await window.relayApi.reloadProcessTun(activeNode.id);
-      if (res.ok) setAppliedFingerprint(currentFingerprint);
+      const res = await window.relayApi.reloadProcessTun(tunnelStatus.nodeId ?? undefined, scope);
       onNotify(res.ok ? 'success' : 'error', res.message);
     } finally {
       setBusy(false);
@@ -241,7 +254,7 @@ export const ClientProcessTun: React.FC<ClientProcessTunProps> = ({
   };
 
   const handlePreviewConfig = async () => {
-    const res = await window.relayApi.previewProcessTunConfig(proxyTarget, tunPrefs);
+    const res = await window.relayApi.previewProcessTunConfig(proxyTarget, { ...tunPrefs, scope });
     if (!res.ok || !res.data) {
       onNotify('warn', res.message);
       return;
@@ -253,7 +266,7 @@ export const ClientProcessTun: React.FC<ClientProcessTunProps> = ({
     const nextRules = rules.map((r) => (r.id === ruleId ? { ...r, enabled } : r));
     await updateTunPrefs({ rules: nextRules });
     if (isTunRunning) {
-      onNotify('info', '规则状态已变更，点击上方「应用最新规则重载」立即生效');
+      onNotify('info', '规则状态已变更，点击上方「应用更改」立即生效');
     }
   };
 
@@ -261,6 +274,16 @@ export const ClientProcessTun: React.FC<ClientProcessTunProps> = ({
     const nextRules = rules.filter((r) => r.id !== ruleId);
     await updateTunPrefs({ rules: nextRules });
     onNotify('info', '已移除该透明代理规则');
+  };
+
+  const addRelated = async (candidate: RelatedApp) => {
+    setBusy(true);
+    try {
+      await updateTunPrefs({ rules: [...rules, relatedAppRule(candidate)] });
+      onNotify('success', isTunRunning ? '已保存程序路径，点击「应用更改」生效' : '已保存程序路径');
+    } finally {
+      setBusy(false);
+    }
   };
 
   const handleQuickAddPreset = async (preset: ProcessTunPreset) => {
@@ -276,32 +299,29 @@ export const ClientProcessTun: React.FC<ClientProcessTunProps> = ({
     onNotify(
       'success',
       isTunRunning
-        ? `已添加「${preset.name}」，点击「应用最新规则重载」后立即生效`
+        ? `已添加「${preset.name}」，点击「应用更改」后立即生效`
         : `已添加「${preset.name}」规则`
     );
   };
 
   const handleImportFromProxiedApp = async (appItem: ProxiedAppProfile) => {
     const exeName = normalizeProcessName(appItem.exePath);
-    const normalizedPath = appItem.exePath.trim().replace(/\//g, '\\');
-    const lastSep = normalizedPath.lastIndexOf('\\');
-    const parentDir = lastSep > 2 ? normalizedPath.slice(0, lastSep) : '';
-
     const newRule: ProcessTunRule = {
       id: `tun-rule-app-${Date.now()}`,
       name: appItem.name,
       enabled: true,
       processNames: exeName ? [exeName] : [],
-      directoryPaths: parentDir ? [parentDir] : [],
+      directoryPaths: [],
+      followChildren: true,
       pathRegexes: [],
-      description: '从定向应用启动列表一键导入（含程序目录子进程接管）',
+      description: '按入口进程名匹配，自动发现子进程',
     };
 
     await updateTunPrefs({ rules: [...rules, newRule] });
     onNotify(
       'success',
       isTunRunning
-        ? `已将「${appItem.name}」导入透明代理规则，点击「应用最新规则重载」立即生效`
+        ? `已将「${appItem.name}」导入透明代理规则，点击「应用更改」立即生效`
         : `已将「${appItem.name}」导入透明代理规则`
     );
   };
@@ -408,6 +428,7 @@ export const ClientProcessTun: React.FC<ClientProcessTunProps> = ({
       directoryPaths,
       pathRegexes,
       presetId: editingDraft.presetId,
+      followChildren: editingDraft.followChildren,
     };
 
     const nextRules = editingDraft.isNew
@@ -419,7 +440,7 @@ export const ClientProcessTun: React.FC<ClientProcessTunProps> = ({
     onNotify(
       'success',
       isTunRunning
-        ? `已保存规则「${cleanName}」，点击「应用最新规则重载」立即生效`
+        ? `已保存规则「${cleanName}」，点击「应用更改」立即生效`
         : `已保存规则「${cleanName}」`
     );
   };
@@ -436,143 +457,51 @@ export const ClientProcessTun: React.FC<ClientProcessTunProps> = ({
     );
   });
 
-  const statusBadge = {
-    stopped: { variant: 'neutral' as const, label: '未开启（全部直连）' },
-    starting: { variant: 'warn' as const, label: '正在创建虚拟网卡...' },
-    running: { variant: 'success' as const, label: '透明分流运行中' },
-    error: { variant: 'danger' as const, label: '启动异常' },
-  }[processTunStatus.state];
+  const modes = { selected: '自动捕获', launch: '单独启动', system: '系统全局' } as const;
+  const runningScope = processTunStatus.scope ?? 'selected';
+  const switching = isTunRunning && runningScope !== scope;
+  const locked = busy || processTunStatus.state === 'starting';
+  const empty = view === 'selected' && !effectiveMatchers.processNames.length && !effectiveMatchers.pathRegexes.length;
+  const extra = rules.filter(rule => rule.enabled && !PROXY_TARGETS.some(t => targetRule(t, rules) === rule));
 
   return (
     <div className="stack-md">
       <div className="page-header">
-        <div>
-          <h1 className="page-title">进程级透明代理（sing-box 分应用 TUN）</h1>
-          <p className="page-desc">
-            彻底免系统代理、免应用内配置：在虚拟网卡层仅接管下方已启用规则中的程序及其子进程，系统其余所有软件 100% 直连不受影响
-          </p>
-        </div>
-        <button
-          type="button"
-          className="btn btn-sm btn-ghost"
-          onClick={() => setShowGuide((v) => !v)}
-        >
-          {showGuide ? '收起使用指引' : '展开使用指引'}
-        </button>
+        <h1 className="page-title">代理中心</h1>
+        <StatusBadge variant={isTunnelConnected ? 'success' : 'neutral'}
+          label={isTunnelConnected ? tunnelStatus.nodeName + ' · 127.0.0.1:' + tunnelStatus.localPort : '隧道未连接'} />
       </div>
-
-      {/* Clear 3-Step Usage Guide */}
-      {showGuide && (
-        <div className="card stack-sm">
-          <div className="row-between">
-            <h3 className="card-title">
-              <IconShield size={17} />
-              3 步快速上手（为什么能彻底解决 Antigravity 插件/子进程不走代理？）
-            </h3>
-            <StatusBadge variant="accent" dot={false} label="不影响系统其他软件" />
+      <div className="proxy-modes" role="group" aria-label="代理模式">
+        {(['selected', 'launch', 'system'] as const).map(id =>
+          <button key={id} aria-pressed={view === id} onClick={() => setView(id)}>{modes[id]}</button>)}
+      </div>
+      <section className="card stack-sm">
+        <div className="row-between proxy-control">
+          <div>
+            <strong role="status">{isTunRunning
+              ? modes[runningScope] + (processTunStatus.state === 'starting' ? ' · 启动中' : ' · 运行中')
+              : launching ? '选择启动入口' : '透明代理未开启'}</strong>
+            <small>{launching ? (isTunRunning ? '先停止透明代理，再单独启动应用。' : '只为从这里启动的实例设置代理。')
+              : view === 'system' ? '通过虚拟网卡代理整机公网流量。'
+              : '从任意入口打开所选应用，自动跟踪子进程。'}</small>
           </div>
-          <p style={{ fontSize: 13, color: 'var(--text-secondary)', margin: 0, lineHeight: 1.6 }}>
-            像 <strong>Antigravity</strong> 的 <code>gdrive</code> / <code>gh</code> 插件代理、Go 语言服务或原生客户端子进程会直接发起底层 Socket 连接，完全忽略 <code>HTTP_PROXY</code> 环境变量。
-            开启进程级透明代理后，<code>sing-box</code> 会在虚拟网卡层按<strong>进程名 + 程序目录</strong>精准识别流量并转发到本软件本地端口，<strong>所有未命中的程序默认全部直连</strong>，且自动排除局域网与 <code>127.0.0.1</code> 回环。
-          </p>
-          <div className="grid-3">
-            <div className="metric-tile">
-              <div className="metric-label">第 1 步 · 准备环境</div>
-              <div style={{ fontSize: 13, fontWeight: 600, marginTop: 4 }}>
-                安装 sing-box + 管理员运行
-              </div>
-              <div className="metric-sub" style={{ marginTop: 4 }}>
-                点击下方一键下载或离线导入官方 <code>sing-box.exe/.zip</code>，并以管理员身份运行（创建虚拟网卡所需）。
-              </div>
-            </div>
-            <div className="metric-tile">
-              <div className="metric-label">第 2 步 · 勾选或添加程序</div>
-              <div style={{ fontSize: 13, fontWeight: 600, marginTop: 4 }}>
-                已默认预置 Antigravity 规则
-              </div>
-              <div className="metric-sub" style={{ marginTop: 4 }}>
-                默认已涵盖 Antigravity 及 <code>gdrive/gh</code> 子进程；未来随时可一键添加 Cursor、VS Code 或任意自定义 <code>.exe</code> / 目录。
-              </div>
-            </div>
-            <div className="metric-tile">
-              <div className="metric-label">第 3 步 · 启动并正常打开软件</div>
-              <div style={{ fontSize: 13, fontWeight: 600, marginTop: 4 }}>
-                先连隧道 → 开透明代理 → 直接开软件
-              </div>
-              <div className="metric-sub" style={{ marginTop: 4 }}>
-                开启后<strong>直接双击打开目标软件即可</strong>，无需再配系统代理或环境变量；断开隧道/退出本软件时会自动清理网卡。
-              </div>
-            </div>
-          </div>
-          <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-            注意：请勿与 Clash / v2rayN 等其他软件的 TUN 模式同时开启，以免路由表冲突；如某个冷门子进程仍未走代理，编辑规则将其所在目录加入「目录路径匹配」即可自动覆盖整目录。
+          <div className="row-wrap">
+            {isTunRunning && <button className="btn btn-sm btn-danger" disabled={locked} onClick={handleToggleTun}>停止透明代理</button>}
+            {!launching && (!isTunRunning || configPendingReload || switching) &&
+              <button className="btn btn-primary" disabled={locked || empty || !isTunnelConnected || needsAdmin || !singBoxReady}
+                onClick={isTunRunning ? handleReloadTun : handleToggleTun}>
+                {switching ? '切换到' + modes[scope] : isTunRunning ? '应用更改' : '开启' + modes[scope]}
+              </button>}
           </div>
         </div>
-      )}
-
-      {/* Primary Control & Live Status Card */}
-      <div className="card stack-sm">
-        <div className="row-between" style={{ flexWrap: 'wrap', gap: 12 }}>
-          <div className="stack-sm" style={{ gap: 4 }}>
-            <div className="row-wrap" style={{ gap: 10 }}>
-              <StatusBadge variant={statusBadge.variant} label={statusBadge.label} />
-              <span className="mono" style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>
-                虚拟网卡：{processTunStatus.interfaceName}
-              </span>
-              {isTunRunning && processTunStatus.pid && (
-                <span className="mono" style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-                  PID {processTunStatus.pid}
-                </span>
-              )}
-            </div>
-            <div style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>
-              上游出口：
-              <span className="mono">127.0.0.1:{proxyTarget.localPort}</span>（
-              {proxyTarget.mode === 'localForward'
-                ? 'HTTP 本地转发'
-                : tunnelStatus.activeEngine === 'hysteria2' && !tunnelStatus.fallbackActive
-                ? 'QUIC / Hysteria 2 SOCKS5'
-                : 'OpenSSH SOCKS5'}
-              ） · 已启用 <strong>{effectiveMatchers.activeRuleCount}</strong> 条规则（
-              {effectiveMatchers.processNames.length} 个进程名 +{' '}
-              {effectiveMatchers.pathRegexes.length} 条目录/正则）
-            </div>
-          </div>
-
-          <div className="row-wrap" style={{ gap: 8 }}>
-            {configPendingReload && (
-              <button
-                className="btn btn-primary"
-                onClick={handleReloadTun}
-                disabled={busy}
-              >
-                <IconRefresh size={15} />
-                应用最新规则重载
-              </button>
-            )}
-            <button
-              className={`btn ${isTunRunning ? 'btn-danger' : 'btn-primary'}`}
-              onClick={handleToggleTun}
-              disabled={busy || (!isTunRunning && (needsAdmin || !singBoxReady || !isTunnelConnected))}
-            >
-              <IconPower size={15} />
-              {busy
-                ? '处理中...'
-                : isTunRunning
-                ? '停止透明代理'
-                : '开启进程级透明代理'}
-            </button>
-            <button className="btn btn-sm" onClick={handlePreviewConfig}>
-              预览配置 JSON
-            </button>
-          </div>
-        </div>
-
+        {empty && <small>{isTunRunning ? '没有选中目标。如需结束当前代理，请点击停止。' : '请至少选择一个目标。'}</small>}
+        {view === 'selected' && isTunRunning && !switching && configPendingReload &&
+          <small>规则已保存，应用更改后对新连接生效。</small>}
         {/* Actionable Prerequisite Alerts */}
-        {needsAdmin && (
+        {!launching && needsAdmin && (
           <div className="callout callout-warn row-between" style={{ gap: 12 }}>
             <span>
-              <strong>需要管理员权限：</strong>Windows 创建虚拟网卡（Wintun）需要以管理员身份运行本软件（仅用于本机分应用透明分流，不修改系统代理）。
+              创建虚拟网卡需要管理员权限。
             </span>
             <button
               className="btn btn-sm btn-primary"
@@ -584,10 +513,10 @@ export const ClientProcessTun: React.FC<ClientProcessTunProps> = ({
           </div>
         )}
 
-        {!singBoxReady && (
+        {!launching && !singBoxReady && (
           <div className="callout row-between" style={{ gap: 12 }}>
             <span>
-              <strong>尚未安装 sing-box 内核：</strong>点击右侧按钮一键下载官方发布包，或导入已下载的 <code>sing-box.exe</code> / <code>.zip</code>。
+              需要安装 sing-box 内核。
             </span>
             <div className="row-wrap" style={{ gap: 6, flexShrink: 0 }}>
               <button
@@ -611,7 +540,7 @@ export const ClientProcessTun: React.FC<ClientProcessTunProps> = ({
         {!isTunnelConnected && !isTunRunning && (
           <div className="callout row-between" style={{ gap: 12 }}>
             <span>
-              <strong>主隧道尚未连接：</strong>请先连接中转隧道确保本地代理端口 <code>127.0.0.1:{proxyTarget.localPort}</code> 就绪，再开启透明代理。
+              请先连接中转节点。
             </span>
             <button
               className="btn btn-sm btn-primary"
@@ -624,6 +553,9 @@ export const ClientProcessTun: React.FC<ClientProcessTunProps> = ({
           </div>
         )}
 
+        {isTunRunning && !processTunStatus.lastError && processTunStatus.diagnosticHint && (
+          <div className="callout callout-warn">{processTunStatus.diagnosticHint}</div>
+        )}
         {processTunStatus.lastError && (
           <div className="callout callout-danger stack-sm" style={{ gap: 4 }}>
             <div>
@@ -635,15 +567,29 @@ export const ClientProcessTun: React.FC<ClientProcessTunProps> = ({
             )}
           </div>
         )}
-      </div>
-
+        {view === 'system' ? <div className="callout callout-warn">
+          开启后接管 IPv4 和 IPv6，保留本机、局域网、中转地址和隧道组件直连。退出或停止后恢复。
+          {(tunnelStatus.activeEngine !== 'hysteria2' || tunnelStatus.fallbackActive || tunnelStatus.mode === 'localForward') &&
+            '当前链路仅支持 TCP，公网 UDP 将被拒绝。'}
+        </div> : <ProxyTargets launch={launching} prefs={tunPrefs} notify={onNotify}
+          blocked={locked || (launching && (!isTunnelConnected || isTunRunning))}
+          tools={() => onNavigate('tools')} update={updateTunPrefs} />}
+        {view === 'selected' && extra.length > 0 &&
+          <small>其他已选规则 · {extra.map(rule => rule.name).join('、')}</small>}
+        {view === 'selected' && discovery && <div role="status" className="proxy-discovery">
+          {discoveryLabels[discovery.state]} · {discovery.entries.length} 个入口 · 已发现 {discovery.children.length} 个子程序路径
+        </div>}
+        {launching && <small>使用启动参数和环境变量。忽略代理设置的程序请用自动捕获。切换端口后需重启应用。</small>}
+      </section>
+      {view === 'selected' && <>
+      <details className="card proxy-details"><summary>规则管理与自定义应用 · 已选 {rules.filter(r => r.enabled).length} 条</summary>
       {/* Per-Application Process Rules Card */}
       <div className="card stack-sm">
         <div className="card-header" style={{ marginBottom: 4 }}>
           <div>
-            <h3 className="card-title">分应用透明代理规则（白名单接管，其余全部直连）</h3>
+            <h3 className="card-title">应用规则</h3>
             <p className="card-subtitle">
-              仅勾选启用的规则会走中转隧道；支持同时匹配进程名与整个安装/插件目录，轻松覆盖任意新程序及其所有子进程
+              为入口规则开启「自动发现子进程」后，也会跟踪在其他目录启动的助手程序。
             </p>
           </div>
           <button
@@ -683,7 +629,10 @@ export const ClientProcessTun: React.FC<ClientProcessTunProps> = ({
                       dot={false}
                       label={rule.enabled ? '已启用' : '已停用'}
                     />
-                    {rule.presetId && (
+                    {rule.enabled && discoveryEntries([rule]).length > 0 && (
+                      <StatusBadge variant="accent" dot={false} label="自动发现子进程" />
+                    )}
+                    {rule.presetId && BUILTIN_PROCESS_TUN_PRESETS.some(p => p.id === rule.presetId) && (
                       <StatusBadge variant="accent" dot={false} label="官方预设" />
                     )}
                   </div>
@@ -785,11 +734,12 @@ export const ClientProcessTun: React.FC<ClientProcessTunProps> = ({
             {unaddedPresets.map((preset) => (
               <button
                 key={preset.id}
+                title={preset.description}
                 type="button"
                 className="btn btn-sm"
                 onClick={() => handleQuickAddPreset(preset)}
               >
-                + {preset.name.split('（')[0]}
+                + {preset.id === 'codex' ? preset.name : preset.name.split('（')[0]}
               </button>
             ))}
           </div>
@@ -799,7 +749,7 @@ export const ClientProcessTun: React.FC<ClientProcessTunProps> = ({
         {importableProxiedApps.length > 0 && (
           <div className="row-wrap" style={{ gap: 6, marginTop: 2 }}>
             <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-              从「定向应用启动」导入（自动含所在目录）：
+              从自定义启动器导入入口程序
             </span>
             {importableProxiedApps.map((appItem) => (
               <button
@@ -815,7 +765,97 @@ export const ClientProcessTun: React.FC<ClientProcessTunProps> = ({
         )}
       </div>
 
-      {/* Kernel & Advanced Settings Row */}
+      </details>
+      <details className="card proxy-details"><summary>子进程与登录诊断</summary>
+        <div className="stack-sm">
+        {!discovery && !entries.length && <small>选中内置应用，或为自定义规则开启自动发现。</small>}
+        {(discovery || entries.length > 0) && (
+          <div className={discovery?.state === 'retrying' || discovery?.state === 'error'
+            ? 'callout callout-warn' : 'callout callout-accent'}>
+            <div className="row-between">
+              <strong>自动发现子进程</strong>
+              <span role="status">{discovery ? discoveryLabels[discovery.state] : '随透明代理启动'}</span>
+            </div>
+            <div style={{ marginTop: 6 }}>入口程序 · {(discovery?.entries ?? entries).join('、')}</div>
+            {discovery && (
+              <div style={{ marginTop: 4, overflowWrap: 'anywhere' }}>
+                当前发现 {discovery.children.length} 个程序路径
+                {discovery.children.length > 0 && ' · ' + discovery.children.join('、')}
+              </div>
+            )}
+            <div style={{ marginTop: 6, fontSize: 12 }}>
+              按完整路径自动更新新连接的分流，无需手动识别或重启代理。同路径的所有实例都会匹配。
+              进程退出后自动移除临时路径，已手动保存的规则继续生效。
+            </div>
+          </div>
+        )}
+
+        {effectiveMatchers.processNames.some((name) => name.toLowerCase() === 'chatgpt.exe') && (
+          <div className="callout">
+            ChatGPT 桌面版会按常用服务域名转发。Windows DNS 服务对相关域名的查询也会使用隧道。
+            开启后完全退出并重新打开 ChatGPT，发送一条新消息，在完整日志中查找「[ChatGPT] 选择代理」。
+            <details style={{ marginTop: 8 }}>
+              <summary style={{ cursor: 'pointer' }}>手动检查与固定助手路径（可选）</summary>
+              <button type="button" className="btn btn-sm" disabled={discovering || busy} onClick={handleDiscovery}>
+                {discovering ? '识别中…' : '识别关联程序'}
+              </button>{' '}
+              登录时可检查当前子进程和回调监听程序。仅添加你选中的路径，同一路径的其他实例也会生效。
+              {discoveryMessage && <div role="status" style={{ marginTop: 6 }}>{discoveryMessage}</div>}
+              {related.map(candidate => {
+                const pattern = executablePattern(candidate.path).toLowerCase();
+                const existing = rules.find(r => r.pathRegexes?.some(rx => rx.toLowerCase() === pattern));
+                const matched = effectiveMatchers.processNames.some(n => n.toLowerCase() === candidate.name.toLowerCase())
+                  || [CHATGPT_STORE_PATH, CODEX_STORE_PATH].some(rx =>
+                    effectiveMatchers.pathRegexes.includes(rx) && new RegExp(rx.slice(4), 'i').test(candidate.path));
+                return (
+                  <div className="row-between" key={candidate.path} style={{ gap: 8, marginTop: 8 }}>
+                    <div style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
+                      <strong>{candidate.name}</strong>
+                      {candidate.listener && ' · 回调端口监听程序'}
+                      {candidate.descendant && ' · ChatGPT 子进程'}
+                      <div className="mono" style={{ fontSize: 12 }}>{candidate.path}</div>
+                    </div>
+                    <button type="button" className="btn btn-sm" style={{ flexShrink: 0 }}
+                      disabled={busy || matched || !!existing} onClick={() => addRelated(candidate)}>
+                      {matched ? '已有匹配规则' : existing ? (existing.enabled ? '已添加' : '已有停用规则') : '仅添加此路径'}
+                    </button>
+                  </div>
+                );
+              })}
+            </details>
+            {processTunStatus.state === 'running' && (
+              <div style={{ marginTop: 8 }}>
+                <button type="button" className="btn btn-sm" disabled={checkingLogin || busy} onClick={handleLoginCheck}>
+                  {checkingLogin ? '检查中…' : '检查登录回调'}
+                </button>{' '}
+                在浏览器等待授权时检查本机 1455 和 1457 端口。仅读取监听程序信息，不读取登录内容。
+                {!checkingLogin && loginCheck && loginCheck.startedAt === processTunStatus.startedAt && (
+                  <div role="status" style={{ marginTop: 6 }}>
+                    {loginCheck.message} 分流记录无法验证令牌交换是否成功。
+                    <div>遇到 <code>invalid_state</code> 时，关闭旧授权页，从桌面版重新发起一次登录，并在同一浏览器个人资料内完成。</div>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+        {effectiveMatchers.processNames.some((name) => name.toLowerCase() === 'codex.exe') && (
+          <div className="callout">
+            Codex 规则覆盖所有 <code>codex.exe</code> 实例，包括命令行和编辑器中的同名进程。
+            规则生效后可在完整日志中搜索「[Codex]」。分流记录仅表示出口选择。
+          </div>
+        )}
+        {effectiveMatchers.processNames.some((name) => name.toLowerCase() === 'msedge.exe') && (
+          <div className="callout">
+            Edge 规则覆盖所有 msedge.exe 窗口。开启后完整退出并重新打开 Edge，在完整日志中查找「[Edge] 选择代理」。
+            常用 ChatGPT 域名会按域名转发，相关 Windows DNS 查询也会使用隧道。此规则不包含 WebView2。
+          </div>
+        )}
+        </div>
+      </details>
+      </>}
+      {!launching && <details className="card proxy-details"><summary>内核与网络设置</summary>
+      <button className="btn btn-sm" style={{marginBottom: 12}} onClick={handlePreviewConfig}>预览配置 JSON</button>
       <div className="grid-2">
         {/* sing-box Kernel Management */}
         <div className="card stack-sm">
@@ -882,7 +922,8 @@ export const ClientProcessTun: React.FC<ClientProcessTunProps> = ({
             </button>
           </div>
           <div style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>
-            被接管进程通过隧道内 TCP DNS（<code>{tunPrefs.remoteDnsServer || DEFAULT_REMOTE_DNS_SERVER}:53</code>）防污染解析；默认使用纯 IPv4 虚拟网卡以避免无 IPv6 环境下未代理浏览器访问双栈站点重置，其余所有进程继续本机直连。
+            {view === 'system' ? '系统全局始终开启双栈，地址族策略只影响 DNS 解析。'
+              : '默认仅接管 IPv4。如果应用直接连接 IPv6 地址，请选择双栈。'}
           </div>
 
           {showAdvanced && (
@@ -899,9 +940,9 @@ export const ClientProcessTun: React.FC<ClientProcessTunProps> = ({
                       })
                     }
                   >
-                    <option value="prefer_ipv4">优先 IPv4 · 纯 IPv4 虚拟网卡（推荐）</option>
-                    <option value="ipv4_only">仅 IPv4 · 纯 IPv4 虚拟网卡（弱网最稳）</option>
-                    <option value="prefer_ipv6">优先 IPv6 · 双栈虚拟网卡（需物理网络支持 IPv6）</option>
+                    <option value="prefer_ipv4">优先 IPv4</option>
+                    <option value="ipv4_only">仅解析 IPv4</option>
+                    <option value="prefer_ipv6">优先 IPv6 · 双栈</option>
                   </select>
                 </div>
                 <div className="field">
@@ -909,7 +950,7 @@ export const ClientProcessTun: React.FC<ClientProcessTunProps> = ({
                   <input
                     className="input mono"
                     value={tunPrefs.remoteDnsServer}
-                    placeholder="1.1.1.1"
+                    placeholder={DEFAULT_REMOTE_DNS_SERVER}
                     onChange={(e) =>
                       updateTunPrefs({ remoteDnsServer: e.target.value })
                     }
@@ -919,11 +960,12 @@ export const ClientProcessTun: React.FC<ClientProcessTunProps> = ({
               <label className="checkbox-row">
                 <input
                   type="checkbox"
-                  checked={tunPrefs.blockQuicOnSsh !== false}
+                  disabled={view === 'system'}
+                  checked={view === 'system' || tunPrefs.blockQuicOnSsh !== false}
                   onChange={(e) => updateTunPrefs({ blockQuicOnSsh: e.target.checked })}
                 />
                 <span>
-                  OpenSSH 模式下拦截被接管进程的 UDP/443 (QUIC)，使其零延迟回退 TCP（Hysteria 2 模式自动放行）
+                  仅 TCP 链路拦截 QUIC，促使应用回退到 TCP
                 </span>
               </label>
             </div>
@@ -931,6 +973,7 @@ export const ClientProcessTun: React.FC<ClientProcessTunProps> = ({
         </div>
       </div>
 
+      </details>}
       {/* Add / Edit Rule Modal */}
       {editingDraft && (
         <Modal
@@ -985,7 +1028,7 @@ export const ClientProcessTun: React.FC<ClientProcessTunProps> = ({
                   onChange={(e) => setIncludeParentDirOnPickExe(e.target.checked)}
                 />
                 <span style={{ fontSize: 12 }}>
-                  选择 .exe 时自动把所在安装目录加入目录匹配（推荐：一并接管该软件拉起的所有同目录子进程）
+                  同时接管所在目录中的所有程序（共享目录请勿勾选）
                 </span>
               </label>
             </div>
@@ -1003,6 +1046,25 @@ export const ClientProcessTun: React.FC<ClientProcessTunProps> = ({
                   setEditingDraft({ ...editingDraft, processNamesText: e.target.value })
                 }
               />
+            </div>
+
+            <div className="callout">
+              <label className="checkbox-row">
+                <input
+                  type="checkbox"
+                  checked={editingDraft.followChildren ?? splitRuleTokens(editingDraft.processNamesText)
+                    .some(isDefaultEntry)}
+                  disabled={!editingDraft.processNamesText.trim()}
+                  onChange={e => setEditingDraft({ ...editingDraft, followChildren: e.target.checked })}
+                />
+                <strong>自动发现子进程</strong>
+              </label>
+              <div style={{ marginTop: 6 }}>
+                {editingDraft.followChildren === undefined
+                  ? '四个内置入口默认开启。'
+                  : '开启后，上方列出的进程名都将作为入口。'}
+                按进程树跟踪多级子程序，跳过系统程序、常见浏览器和共享运行时。仅目录或正则规则不作为入口。
+              </div>
             </div>
 
             <div className="field">

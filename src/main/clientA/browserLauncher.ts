@@ -1,3 +1,4 @@
+import { once } from 'node:events';
 import { spawn } from 'child_process';
 import fs from 'fs';
 import os from 'os';
@@ -89,11 +90,11 @@ export function resolveDefaultBrowserProfileDir(browserId: BrowserPrefs['selecte
   return path.join(localAppData, folderName);
 }
 
-export function launchProxyBrowser(
+export async function launchProxyBrowser(
   node: Pick<NodeProfile, 'mode' | 'localPort' | 'engine'>,
   prefs: BrowserPrefs,
   fallbackActive = false
-): ActionResult {
+): Promise<ActionResult> {
   const detected = detectInstalledBrowsers();
   let exePath = '';
 
@@ -127,6 +128,7 @@ export function launchProxyBrowser(
       stdio: 'ignore',
       windowsHide: false,
     });
+    await once(child, 'spawn');
     child.unref();
     logger.success(
       'clientA',

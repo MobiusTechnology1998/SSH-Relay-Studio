@@ -1,5 +1,7 @@
+import { PROXY_TARGETS, findTarget } from './proxyTargets';
 import type {
-  NodeProfile,
+  RelatedApp,
+  ProcessTunTarget,
   ProcessTunPrefs,
   ProcessTunRule,
   TunnelEngineType,
@@ -33,25 +35,42 @@ export interface ProcessTunPreset {
   pathRegexes: string[];
 }
 
+// Only restore a known destination from an exact TLS/QUIC server name.
+// Never route arbitrary processes based on the site they visit.
+export const CHATGPT_STORE_PATH = '(?i)\\\\WindowsApps\\\\OpenAI\\.ChatGPT-Desktop_[^\\\\]+_2p2nqsd0c76g0\\\\';
+export const CODEX_STORE_PATH = '(?i)\\\\WindowsApps\\\\OpenAI\\.Codex_[^\\\\]+_2p2nqsd0c76g0\\\\';
+export const chatGptStorePattern = new RegExp(
+  [CHATGPT_STORE_PATH, CODEX_STORE_PATH].map(rx => rx.slice(4)).join('|'), 'i'
+);
+const ANTIGRAVITY_HOSTS = [
+  'antigravity.google', 'cloudcode-pa.googleapis.com', 'daily-cloudcode-pa.googleapis.com',
+  'oauth2.googleapis.com', 'accounts.google.com', 'generativelanguage.googleapis.com',
+];
+const CHATGPT_HOSTS = [
+  'chatgpt.com', 'www.chatgpt.com', 'ws.chatgpt.com', 'desktop.chatgpt.com',
+  'auth.openai.com', 'auth0.openai.com', 'chat.openai.com', 'api.openai.com',
+  'platform.openai.com', 'cdn.oaistatic.com', 'persistent.oaistatic.com',
+  'files.oaiusercontent.com', 'cdn.openai.com', 'challenges.cloudflare.com',
+];
+
 export const BUILTIN_PROCESS_TUN_PRESETS: ProcessTunPreset[] = [
-  {
-    id: 'antigravity',
-    name: 'Antigravity（含插件与子进程）',
-    description:
-      '接管 Antigravity 主程序、语言服务、内置插件代理与 gdrive / gh 等全部子进程',
-    processNames: [
-      'Antigravity.exe',
-      'language_server_windows_x64.exe',
-      'agy.exe',
-      'gdrive.exe',
-      'gh.exe',
-      'gdocs.exe',
-      'gsheets.exe',
-      'gslides.exe',
-      'gcalendar.exe',
-    ],
+  ...PROXY_TARGETS.map(target => ({
+    id: target.id,
+    name: target.id === 'chatgpt' ? 'ChatGPT 桌面版' : target.name,
+    description: target.detail,
+    processNames: [target.exe],
     directoryPaths: [],
-    pathRegexes: ['(?i)\\\\Antigravity\\\\', '(?i)\\\\\\.gemini\\\\', '(?i)\\\\\\.antigravity\\\\'],
+    pathRegexes: target.id === 'antigravity'
+      ? ['(?i)\\\\Antigravity\\\\', '(?i)\\\\\\.antigravity\\\\']
+      : target.id === 'chatgpt' ? [CHATGPT_STORE_PATH, CODEX_STORE_PATH] : [],
+  })),
+  {
+    id: 'codex',
+    name: 'Codex（所有 codex.exe 实例）',
+    description: '匹配 codex.exe，包括桌面登录助手、命令行和编辑器中同名的进程。',
+    processNames: ['codex.exe'],
+    directoryPaths: [],
+    pathRegexes: [],
   },
   {
     id: 'cursor',
@@ -124,8 +143,25 @@ export function createRuleFromPreset(preset: ProcessTunPreset, enabled = true): 
   };
 }
 
+export function executablePattern(path: string): string {
+  return '(?i)^' + escapeGoRe2(path) + '$';
+}
+
+export function relatedAppRule(app: RelatedApp): ProcessTunRule {
+  return {
+    id: 'tun-rule-helper-' + Date.now(),
+    name: 'ChatGPT · ' + app.name,
+    enabled: true,
+    processNames: [],
+    directoryPaths: [],
+    pathRegexes: [executablePattern(app.path)],
+    presetId: app.name.toLowerCase() === 'codex.exe' ? 'codex-helper' : 'chatgpt-helper',
+    description: '精确匹配此路径的所有实例，程序移动或改名后需重新识别。',
+  };
+}
+
 export function getDefaultProcessTunPrefs(): ProcessTunPrefs {
-  const antigravityPreset = BUILTIN_PROCESS_TUN_PRESETS[0];
+  const antigravityPreset = BUILTIN_PROCESS_TUN_PRESETS.find(p => p.id === 'antigravity')!;
   return {
     rules: [createRuleFromPreset(antigravityPreset, true)],
     dnsStrategy: 'prefer_ipv4',
@@ -182,6 +218,51 @@ export function splitRuleTokens(raw: string): string[] {
     .split(/[\r\n,;]+/)
     .map((s) => s.trim())
     .filter(Boolean);
+}
+
+// Legacy presets may include shared tools. Treat only the host as the
+// implicit discovery root, never an unrelated copy of an auxiliary program.
+export function isDefaultEntry(name: string) {
+  return PROXY_TARGETS.some(t => t.exe.toLowerCase() === normalizeProcessName(name).toLowerCase());
+}
+
+export function upgradeTargetRules(rules: ProcessTunRule[]) {
+  return rules.map(rule => {
+    if (!rule.presetId || !findTarget(rule.presetId) || !Array.isArray(rule.pathRegexes)) return rule;
+    const preset = BUILTIN_PROCESS_TUN_PRESETS.find(p => p.id === rule.presetId)!;
+    const legacyNames = 'Antigravity.exe,language_server_windows_x64.exe,agy.exe,gdrive.exe,gh.exe,gdocs.exe,gsheets.exe,gslides.exe,gcalendar.exe';
+    if (rule.presetId === 'antigravity' && rule.processNames?.join(',') === legacyNames &&
+        !rule.directoryPaths?.length && rule.pathRegexes.length === 3 &&
+        rule.pathRegexes[0] === preset.pathRegexes[0] && rule.pathRegexes[2] === preset.pathRegexes[1] &&
+        rule.pathRegexes[1] === directoryPathToSingBoxRegex('.gemini')) {
+      return { ...rule, processNames: [...preset.processNames], pathRegexes: [...preset.pathRegexes], description: preset.description };
+    }
+    if (rule.presetId === 'chatgpt' && rule.pathRegexes.includes(CHATGPT_STORE_PATH) && !rule.pathRegexes.includes(CODEX_STORE_PATH)) {
+      return { ...rule, pathRegexes: [...rule.pathRegexes, CODEX_STORE_PATH] };
+    }
+    return rule;
+  });
+}
+export function discoveryEntries(rules: ProcessTunRule[]): string[] {
+  const entries = new Set<string>();
+  for (const rule of rules) {
+    if (!rule.enabled || rule.followChildren === false) continue;
+    for (const raw of rule.processNames ?? []) {
+      const name = normalizeProcessName(raw).toLowerCase();
+      if (!name.endsWith('.exe') || PROTECTED_LOWER_SET.has(name)) continue;
+      if (rule.followChildren || isDefaultEntry(name)) entries.add(name);
+    }
+  }
+  return [...entries];
+}
+
+// Compare the user's static choices, never the live child list. Keep this in
+// the TUN status so revisiting the tab doesn't prompt for a spurious reload.
+export function tunFingerprint(prefs: ProcessTunPrefs) {
+  return JSON.stringify([
+    prefs.scope ?? "selected", prefs.dnsStrategy, prefs.blockQuicOnSsh, prefs.remoteDnsServer, prefs.customSingBoxPath,
+    prefs.scope === 'system' ? [] : prefs.rules.map(r => [r.enabled, r.processNames, r.directoryPaths, r.pathRegexes, r.presetId, r.followChildren]),
+  ]);
 }
 
 export interface EffectiveProcessMatchers {
@@ -260,6 +341,31 @@ export interface BuiltSingBoxTunConfig {
   activeRuleCount: number;
   matchedProcessNames: string[];
   matchedPathRegexes: string[];
+  relayExclusion: string | null;
+  chatGptRouting: boolean;
+  edgeRouting: boolean;
+  chromeRouting: boolean;
+  antigravityRouting: boolean;
+  codexRouting: boolean;
+}
+
+// The relay socket already exists when TUN starts. A "direct" outbound still
+// intercepts that socket, so keep the relay IP outside the adapter entirely.
+export function relayHostRoute(host: string | undefined, dualStack: boolean): string | null {
+  const ip = host?.trim();
+  if (!ip) return null;
+  const parts = ip.split('.');
+  if (parts.length === 4 && parts.every((s) => /^(0|[1-9]\d{0,2})$/.test(s) && Number(s) <= 255)) {
+    return ip + '/32';
+  }
+  if (!dualStack || !ip.includes(':')) return null;
+  const raw = ip.replace(/^\[(.*)\]$/, '$1');
+  if (!/^[a-f0-9:.]+$/i.test(raw)) return null;
+  try {
+    return new URL('http://[' + raw + ']/').hostname.slice(1, -1) + '/128';
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -279,19 +385,23 @@ export interface BuiltSingBoxTunConfig {
  * - Resolves DNS for matched processes over TCP via `relay-proxy` (works on both OpenSSH & Hysteria 2)
  */
 export function buildSingBoxTunConfig(
-  node: Pick<NodeProfile, 'mode' | 'localPort' | 'engine'>,
+  node: ProcessTunTarget,
   prefs: ProcessTunPrefs,
   options?: {
     fallbackActive?: boolean;
     interfaceName?: string;
+    childrenFile?: string;
+    relayAddresses?: string[];
   }
 ): BuiltSingBoxTunConfig {
   if (!Number.isInteger(node.localPort) || node.localPort < 1 || node.localPort > 65535) {
     throw new Error(`本地代理端口无效: ${node.localPort}`);
   }
 
-  const matchers = collectEffectiveProcessMatchers(prefs.rules ?? []);
-  if (matchers.processNames.length === 0 && matchers.pathRegexes.length === 0) {
+  const system = prefs.scope === 'system';
+  const activeRules = system ? [] : prefs.rules ?? [];
+  const matchers = collectEffectiveProcessMatchers(activeRules);
+  if (!system && matchers.processNames.length === 0 && matchers.pathRegexes.length === 0) {
     throw new Error('请至少启用一条包含进程名或程序目录的透明代理规则');
   }
 
@@ -302,9 +412,18 @@ export function buildSingBoxTunConfig(
   const isTcpOnlyRelay = node.mode === 'localForward' || effectiveEngine !== 'hysteria2';
   const remoteDnsServer = (prefs.remoteDnsServer || DEFAULT_REMOTE_DNS_SERVER).trim() || DEFAULT_REMOTE_DNS_SERVER;
   const dnsStrategy = prefs.dnsStrategy || 'prefer_ipv4';
-  const enableIpv6Tun = dnsStrategy === 'prefer_ipv6';
+  const enableIpv6Tun = system || dnsStrategy === 'prefer_ipv6';
 
+  const entries = discoveryEntries(activeRules);
+  const childrenFile = entries.length ? options?.childrenFile : undefined;
+  const childMatch = { rule_set: ['entry-children'] };
   const dnsRules: Array<Record<string, unknown>> = [];
+  if (system) {
+    dnsRules.push({ process_name: [...PROTECTED_RELAY_PROCESS_NAMES], action: 'route', server: 'dns-local' });
+    if (node.host && !relayHostRoute(node.host, true)) {
+      dnsRules.push({ domain: [node.host], action: 'route', server: 'dns-local' });
+    }
+  }
   if (!enableIpv6Tun) {
     // Prevent proxied apps from resolving AAAA and bypassing the IPv4-only TUN via physical IPv6
     if (matchers.processNames.length > 0) {
@@ -339,6 +458,55 @@ export function buildSingBoxTunConfig(
     });
   }
 
+  if (childrenFile) {
+    if (!enableIpv6Tun) dnsRules.push({ ...childMatch, query_type: ['AAAA'], action: 'predefined', rcode: 'NOERROR' });
+    dnsRules.push({ ...childMatch, action: 'route', server: 'dns-remote' });
+  }
+
+  // Match only explicitly enabled apps. Windows executable names are
+  // case-insensitive even if the core compares basenames literally.
+  function appMatchers(exe: string, paths: string[] = []) {
+    const names = matchers.processNames.filter(n => n.toLowerCase() === exe.toLowerCase());
+    if (names.length) paths.push('(?i)\\\\' + escapeGoRe2(exe) + '$');
+    return [
+      ...(names.length ? [{ process_name: names }] : []),
+      ...(paths.length ? [{ process_path_regex: paths }] : []),
+    ];
+  }
+  const helpers = (id: string) => activeRules
+    .filter(rule => rule.enabled && rule.presetId === id)
+    .flatMap(rule => rule.pathRegexes ?? []).map(pattern => pattern.trim()).filter(Boolean);
+  const chatGptMatchers = appMatchers('ChatGPT.exe', [
+    ...matchers.pathRegexes.filter(r => r === CHATGPT_STORE_PATH || r === CODEX_STORE_PATH),
+    ...helpers('chatgpt-helper'),
+  ]);
+  const edgeMatchers = appMatchers('msedge.exe');
+  const chromeMatchers = appMatchers('chrome.exe');
+  const antigravityMatchers = appMatchers('Antigravity.exe', helpers('antigravity'));
+  const chromeRouting = chromeMatchers.length > 0;
+  const antigravityRouting = antigravityMatchers.length > 0;
+  const codexMatchers = appMatchers('codex.exe', helpers('codex-helper'));
+  const chatGptRouting = chatGptMatchers.length > 0;
+  const edgeRouting = edgeMatchers.length > 0;
+  const codexRouting = codexMatchers.length > 0;
+  // The Windows shared DNS service may issue the lookup on behalf of the app.
+  if (chatGptRouting || edgeRouting || chromeRouting || codexRouting) {
+    const sharedDns = {
+      process_name: ['svchost.exe', 'System'],
+      domain_suffix: ['chatgpt.com', 'openai.com', 'oaistatic.com', 'oaiusercontent.com'],
+    };
+    if (!enableIpv6Tun) {
+      dnsRules.push({ ...sharedDns, query_type: ['AAAA'], action: 'predefined', rcode: 'NOERROR' });
+    }
+    dnsRules.push({ ...sharedDns, action: 'route', server: 'dns-remote' });
+  }
+
+  if (antigravityRouting) {
+    const sharedDns = { process_name: ['svchost.exe', 'System'], domain: ANTIGRAVITY_HOSTS };
+    if (!enableIpv6Tun) dnsRules.push({ ...sharedDns, query_type: ['AAAA'], action: 'predefined', rcode: 'NOERROR' });
+    dnsRules.push({ ...sharedDns, action: 'route', server: 'dns-remote' });
+  }
+
   const relayOutbound: Record<string, unknown> =
     node.mode === 'localForward'
       ? {
@@ -366,9 +534,13 @@ export function buildSingBoxTunConfig(
     },
   ];
 
+  // In system mode there is no direct public fallback for unsupported UDP.
+  if (system && isTcpOnlyRelay) routeRules.push({ network: 'udp', action: 'reject' });
+
   // In OpenSSH / TCP-only mode, reject UDP/443 (QUIC) ONLY for matched apps so Chromium/Go
   // immediately fall back to TCP TLS instead of stalling on UDP timeouts.
   if (isTcpOnlyRelay && prefs.blockQuicOnSsh !== false) {
+    if (childrenFile) routeRules.push({ ...childMatch, network: 'udp', port: 443, action: 'reject' });
     if (matchers.processNames.length > 0) {
       routeRules.push({
         network: 'udp',
@@ -385,6 +557,41 @@ export function buildSingBoxTunConfig(
         action: 'reject',
       });
     }
+  }
+
+  function addDomainRouting(outbound: string, rules: Array<Record<string, unknown>>, hosts = CHATGPT_HOSTS) {
+    // An IP from the Windows cache can be stale even after the DNS rule
+    // changes. Read ClientHello only, without terminating TLS or changing SNI.
+    const app = { type: 'logical', mode: 'or', rules };
+    const scoped = (criteria: Record<string, unknown>) => ({
+      type: 'logical', mode: 'and', rules: [app, criteria],
+    });
+    routeRules.push({
+      ...scoped({ port: 443 }), action: 'sniff', sniffer: ['tls', 'quic'], timeout: '500ms',
+    });
+    for (const host of hosts) {
+      routeRules.push({
+        ...scoped({ port: 443, protocol: ['tls', 'quic'], domain: [host] }),
+        action: 'route', outbound, override_address: host,
+      });
+    }
+    // A distinct tag lets us attribute the outbound without logging other apps.
+    routeRules.push({ ...app, action: 'route', outbound });
+  }
+
+  // Prefer the explicit Codex tag even for an executable in the ChatGPT Store directory.
+  if (codexRouting) addDomainRouting('codex-relay', codexMatchers);
+  if (chatGptRouting) addDomainRouting('chatgpt-relay', chatGptMatchers);
+  if (edgeRouting) addDomainRouting('edge-relay', edgeMatchers);
+  if (chromeRouting) addDomainRouting('chrome-relay', chromeMatchers);
+  if (antigravityRouting) addDomainRouting('antigravity-relay', antigravityMatchers, ANTIGRAVITY_HOSTS);
+  if (childrenFile) {
+    const hosts = [
+      ...(entries.includes('chatgpt.exe') ? CHATGPT_HOSTS : []),
+      ...(entries.includes('antigravity.exe') ? ANTIGRAVITY_HOSTS : []),
+    ];
+    if (hosts.length) addDomainRouting('child-relay', [childMatch], hosts);
+    else routeRules.push({ ...childMatch, action: 'route', outbound: 'child-relay' });
   }
 
   if (matchers.processNames.length > 0) {
@@ -427,6 +634,13 @@ export function buildSingBoxTunConfig(
         '100.64.0.0/10',
       ];
 
+  const relayExclusion = relayHostRoute(node.host, enableIpv6Tun);
+  if (relayExclusion) routeExcludeAddresses.push(relayExclusion);
+  for (const address of options?.relayAddresses ?? []) {
+    const route = relayHostRoute(address, enableIpv6Tun);
+    if (route && !routeExcludeAddresses.includes(route)) routeExcludeAddresses.push(route);
+  }
+
   const configObj: Record<string, unknown> = {
     log: {
       level: 'info',
@@ -447,7 +661,7 @@ export function buildSingBoxTunConfig(
         },
       ],
       rules: dnsRules,
-      final: 'dns-local',
+      final: system ? 'dns-remote' : 'dns-local',
       strategy: dnsStrategy,
     },
     inbounds: [
@@ -469,12 +683,21 @@ export function buildSingBoxTunConfig(
         tag: 'direct',
       },
       relayOutbound,
+      ...(chatGptRouting ? [{ ...relayOutbound, tag: 'chatgpt-relay' }] : []),
+      ...(chromeRouting ? [{ ...relayOutbound, tag: 'chrome-relay' }] : []),
+      ...(antigravityRouting ? [{ ...relayOutbound, tag: 'antigravity-relay' }] : []),
+      ...(edgeRouting ? [{ ...relayOutbound, tag: 'edge-relay' }] : []),
+      ...(codexRouting ? [{ ...relayOutbound, tag: 'codex-relay' }] : []),
+      ...(childrenFile ? [{ ...relayOutbound, tag: 'child-relay' }] : []),
     ],
     route: {
+      ...(childrenFile ? { rule_set: [
+        { type: 'local', tag: 'entry-children', format: 'source', path: childrenFile },
+      ] } : {}),
       auto_detect_interface: true,
       default_domain_resolver: 'dns-local',
       rules: routeRules,
-      final: 'direct',
+      final: system ? 'relay-proxy' : 'direct',
     },
   };
 
@@ -486,6 +709,12 @@ export function buildSingBoxTunConfig(
     activeRuleCount: matchers.activeRuleCount,
     matchedProcessNames: matchers.processNames,
     matchedPathRegexes: matchers.pathRegexes,
+    relayExclusion,
+    chatGptRouting,
+    edgeRouting,
+    chromeRouting,
+    antigravityRouting,
+    codexRouting,
   };
 }
 

@@ -1,7 +1,7 @@
 import { app } from 'electron';
 import fs from 'fs';
 import path from 'path';
-import { getDefaultProcessTunPrefs } from '../shared/singBoxConfig';
+import { getDefaultProcessTunPrefs, upgradeTargetRules } from '../shared/singBoxConfig';
 import type { AppSettings, NodeProfile } from '../shared/types';
 
 export function getDefaultSettings(): AppSettings {
@@ -57,7 +57,7 @@ class SettingsStore {
             ...(parsedTun ?? {}),
             rules:
               parsedTun && Array.isArray(parsedTun.rules)
-                ? parsedTun.rules
+                ? upgradeTargetRules(parsedTun.rules)
                 : defaults.processTun.rules,
           },
           serverPrefs: {

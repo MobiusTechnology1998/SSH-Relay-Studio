@@ -16,11 +16,13 @@ import path from 'path';
 import type { SshdConfigUpdate } from '../shared/sshConfigParser';
 import type {
   AppRole,
+  CaptureScope,
   AppSettings,
   BrowserPrefs,
   EnvironmentInfo,
   NodeProfile,
   ProcessTunPrefs,
+  ProcessTunTarget,
   ProxiedAppProfile,
   QuicServerConfigInput,
   ServerOverview,
@@ -38,7 +40,9 @@ import {
   scanHostKeys,
   trustHostKeys,
 } from './clientA/keyManager';
+import { discoverRelatedApps } from './clientA/relatedApps';
 import { processTunManager } from './clientA/processTunManager';
+import { launchEntry, liveTarget } from './clientA/entryLauncher';
 import { tunnelManager } from './clientA/tunnelManager';
 import { logger } from './logger';
 import {
@@ -186,18 +190,14 @@ function updateTrayUI(): void {
       },
       {
         label: tunActive
-          ? `停止进程级透明代理 (${tunStatus.activeRuleCount} 条规则)`
-          : '开启进程级透明代理 (sing-box)',
-        enabled: tunActive || Boolean(activeNode),
+          ? (tunStatus.scope === 'system' ? '停止系统全局代理' : '停止自动捕获')
+          : '开启自动捕获',
+        enabled: tunActive || status.state === 'connected',
         click: async () => {
           if (tunActive) {
             await processTunManager.stop();
-          } else if (activeNode) {
-            await processTunManager.start(
-              activeNode,
-              settings.processTun,
-              tunnelManager.getStatus().fallbackActive
-            );
+          } else {
+            await applyCapture('selected');
           }
         },
       },
@@ -221,10 +221,11 @@ function updateTrayUI(): void {
       },
       {
         label: '启动独立代理浏览器',
-        enabled: Boolean(activeNode),
+        enabled: status.state === 'connected',
         click: () => {
-          if (activeNode) {
-            launchProxyBrowser(activeNode, settings.browser);
+          const live = liveTarget(tunnelManager.getStatus());
+          if (live) {
+            void launchProxyBrowser(live, settings.browser, tunnelManager.getStatus().fallbackActive);
           }
         },
       },
@@ -308,6 +309,18 @@ function createTray(): void {
   }
 }
 
+// Scope is an explicit action, not a sticky setting. Never start global
+// capture from an ordinary tray action or a pending settings change.
+async function applyCapture(scope: CaptureScope, expectedNodeId?: string) {
+  const status = tunnelManager.getStatus();
+  const target = liveTarget(status, tunnelManager.getRelayHost());
+  if (!target || (expectedNodeId && expectedNodeId !== status.nodeId)) {
+    return { ok: false, message: '隧道未就绪或节点发生变化，请先确认连接。' };
+  }
+  const prefs = { ...settingsStore.load().processTun, scope: scope === 'system' ? 'system' as const : 'selected' as const };
+  return processTunManager.start(target, prefs, status.fallbackActive);
+}
+
 function registerIpcHandlers(): void {
   // ===== App & Environment =====
   ipcMain.handle('app:getEnvInfo', async (): Promise<EnvironmentInfo> => {
@@ -349,7 +362,8 @@ function registerIpcHandlers(): void {
     return updated;
   });
 
-  ipcMain.handle('app:setRole', (_e, role: AppRole) => {
+  ipcMain.handle('app:setRole', async (_e, role: AppRole) => {
+    if (role !== 'clientA') await processTunManager.stop(true);
     const updated = settingsStore.update({ role });
     logger.info(
       'system',
@@ -432,50 +446,28 @@ function registerIpcHandlers(): void {
   ipcMain.handle('clientA:killOrphanSsh', () => tunnelManager.killOrphanSshProcesses());
 
   // ===== Client A: Per-Process Split-TUN (sing-box) =====
+  ipcMain.handle('clientA:discoverRelatedApps', () => discoverRelatedApps());
+  ipcMain.handle('clientA:inspectLogin', () => processTunManager.inspectLogin());
   ipcMain.handle('clientA:getProcessTunStatus', () => processTunManager.getStatus());
 
-  ipcMain.handle('clientA:startProcessTun', async (_e, nodeId?: string) => {
-    const settings = settingsStore.load();
-    const targetNode = nodeId
-      ? settings.nodes.find((n) => n.id === nodeId)
-      : settingsStore.getActiveNode();
-    if (!targetNode) {
-      return { ok: false, message: '请先添加一个中转节点（设备 B）并连接主隧道' };
-    }
-    return processTunManager.start(
-      targetNode,
-      settings.processTun,
-      tunnelManager.getStatus().fallbackActive
-    );
-  });
-
+  ipcMain.handle('clientA:startProcessTun', (_e, nodeId?: string, scope: CaptureScope = 'selected') =>
+    applyCapture(scope, nodeId));
   ipcMain.handle('clientA:stopProcessTun', () => processTunManager.stop());
-
-  ipcMain.handle('clientA:reloadProcessTun', async (_e, nodeId?: string) => {
-    const settings = settingsStore.load();
-    const targetNode = nodeId
-      ? settings.nodes.find((n) => n.id === nodeId)
-      : settingsStore.getActiveNode();
-    if (!targetNode) {
-      return { ok: false, message: '未找到可用的中转节点' };
-    }
-    return processTunManager.reload(
-      targetNode,
-      settings.processTun,
-      tunnelManager.getStatus().fallbackActive
-    );
-  });
+  ipcMain.handle('clientA:reloadProcessTun', (_e, nodeId?: string, scope?: CaptureScope) =>
+    applyCapture(scope ?? processTunManager.getStatus().scope ?? 'selected', nodeId));
+  ipcMain.handle('clientA:launchEntry', (_e, id: string) =>
+    launchEntry(id, settingsStore.load(), () => tunnelManager.getStatus(), () => processTunManager.isRunning()));
 
   ipcMain.handle(
     'clientA:previewProcessTunConfig',
     (
       _e,
-      node: Pick<NodeProfile, 'mode' | 'localPort' | 'engine'>,
+      node: ProcessTunTarget,
       prefs?: ProcessTunPrefs
     ) => {
       const effectivePrefs = prefs ?? settingsStore.load().processTun;
       return processTunManager.previewConfig(
-        node,
+        liveTarget(tunnelManager.getStatus(), tunnelManager.getRelayHost()) ?? node,
         effectivePrefs,
         tunnelManager.getStatus().fallbackActive
       );
@@ -506,14 +498,23 @@ function registerIpcHandlers(): void {
   ipcMain.handle('clientA:detectBrowsers', () => detectInstalledBrowsers());
   ipcMain.handle(
     'clientA:launchProxyBrowser',
-    (_e, node: Pick<NodeProfile, 'mode' | 'localPort' | 'engine'>, prefs: BrowserPrefs) =>
-      launchProxyBrowser(node, prefs, tunnelManager.getStatus().fallbackActive)
+    (_e, _node: ProcessTunTarget, prefs: BrowserPrefs) => {
+      const status = tunnelManager.getStatus();
+      const target = liveTarget(status);
+      if (!target) return { ok: false, message: '请先连接隧道。' };
+      return launchProxyBrowser(target, prefs, status.fallbackActive);
+    }
   );
   ipcMain.handle('clientA:detectDesktopApps', () => detectCommonDesktopApps());
   ipcMain.handle(
     'clientA:launchProxiedApp',
-    (_e, appProfile: ProxiedAppProfile, node: Pick<NodeProfile, 'mode' | 'localPort' | 'engine'>) =>
-      launchProxiedApp(appProfile, node, tunnelManager.getStatus().fallbackActive)
+    (_e, appProfile: ProxiedAppProfile) => {
+      const status = tunnelManager.getStatus();
+      const target = liveTarget(status);
+      if (!target) return { ok: false, message: '请先连接隧道。' };
+      if (processTunManager.isRunning()) return { ok: false, message: '请先停止透明代理，再单独启动。' };
+      return launchProxiedApp(appProfile, target, status.fallbackActive);
+    }
   );
   ipcMain.handle(
     'clientA:runDiagnostics',
@@ -687,23 +688,31 @@ if (!gotLock) {
       if (mainWindow && !mainWindow.isDestroyed()) {
         mainWindow.webContents.send('clientA:tunnelStatus', status);
       }
+      if (status.state === 'error' && processTunManager.isRunning()) {
+        logger.warn('clientA', '隧道异常，正在停止透明代理并恢复系统路由。');
+        void processTunManager.stop(true);
+      }
       // Keep running per-process TUN synchronized if tunnel port/mode/engine changes
       if (status.state === 'connected' && processTunManager.getStatus().state === 'running') {
         const tunSt = processTunManager.getStatus();
+        const host = tunnelManager.getRelayHost();
         const effectiveEngine = status.fallbackActive ? 'openssh' : status.activeEngine;
         if (
+          processTunManager.getRelayHost() !== host ||
           tunSt.targetLocalPort !== status.localPort ||
           tunSt.targetMode !== status.mode ||
           tunSt.targetEngine !== effectiveEngine
         ) {
-          const currentSettings = settingsStore.load();
+          const applied = processTunManager.getAppliedPrefs();
+          if (!applied) return;
           void processTunManager.reload(
             {
+              host,
               mode: status.mode,
               localPort: status.localPort,
               engine: status.activeEngine,
             },
-            currentSettings.processTun,
+            applied,
             status.fallbackActive
           );
         }

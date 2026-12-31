@@ -205,10 +205,10 @@ export const App: React.FC = () => {
 
   const clientNav = [
     { id: 'dashboard', label: '隧道控制台', icon: <IconPower size={17} /> },
-    { id: 'processTun', label: '进程级代理', icon: <IconShield size={17} /> },
+    { id: 'processTun', label: '代理中心', icon: <IconShield size={17} /> },
     { id: 'nodes', label: '中转节点管理', icon: <IconNodes size={17} /> },
     { id: 'keys', label: '密钥与免密配对', icon: <IconKey size={17} /> },
-    { id: 'tools', label: '浏览器与诊断', icon: <IconActivity size={17} /> },
+    { id: 'tools', label: '工具与诊断', icon: <IconActivity size={17} /> },
   ];
 
   const serverNav = [
@@ -332,7 +332,7 @@ export const App: React.FC = () => {
                   }
                   label={
                     processTunStatus.state === 'running'
-                      ? `${processTunStatus.activeRuleCount} 规则`
+                      ? processTunStatus.scope === 'system' ? '系统全局' : `${processTunStatus.activeRuleCount} 规则`
                       : processTunStatus.state === 'starting'
                       ? '启动中'
                       : processTunStatus.state === 'error'

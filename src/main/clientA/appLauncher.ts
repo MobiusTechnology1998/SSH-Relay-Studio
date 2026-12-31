@@ -1,3 +1,5 @@
+import type { ProxyTarget } from '../../shared/proxyTargets';
+import { once } from 'events';
 import { spawn } from 'child_process';
 import fs from 'fs';
 import os from 'os';
@@ -10,7 +12,7 @@ import type {
   ProxiedAppProfile,
 } from '../../shared/types';
 import { logger } from '../logger';
-import { IS_WINDOWS } from '../platform/shell';
+import { IS_WINDOWS, runPowerShell } from '../platform/shell';
 import { expandWindowsEnvVars } from './browserLauncher';
 
 /**
@@ -31,11 +33,36 @@ function hasElectronOrChromiumRuntimeFiles(exePath: string): boolean {
   }
 }
 
-/**
- * Fast, zero-scan detection of popular Windows developer/AI/chat applications
- * so users can add them to the per-app proxy launcher in one click.
- */
-export function detectCommonDesktopApps(): DetectedDesktopApp[] {
+// Read the current user's package registration. No directory scan or
+// permission changes in WindowsApps, where versioned paths change on update.
+async function findStoreChatGPT(): Promise<string | undefined> {
+  const result = await runPowerShell(
+    [
+      "foreach ($name in @('OpenAI.Codex', 'OpenAI.ChatGPT-Desktop')) {",
+      "  $pkg = Get-AppxPackage -Name $name -ErrorAction SilentlyContinue | Select-Object -First 1",
+      "  if (!$pkg -or $pkg.PackageFamilyName -ne ($name + '_2p2nqsd0c76g0')) { continue }",
+      "  $exe = Join-Path $pkg.InstallLocation 'app\\ChatGPT.exe'",
+      "  if (Test-Path -LiteralPath $exe -PathType Leaf) { $exe; break }",
+      "  $manifest = Get-AppxPackageManifest -Package $pkg.PackageFullName -ErrorAction SilentlyContinue",
+      "  foreach ($item in $manifest.Package.Applications.Application) {",
+      "    if ($item.Executable -and (Split-Path -Leaf $item.Executable) -eq 'ChatGPT.exe') {",
+      "      Join-Path $pkg.InstallLocation $item.Executable",
+      "      return",
+      "    }",
+      "  }",
+      "}",
+    ].join('\n'),
+    6000
+  );
+  const exe = result.stdout.trim();
+  return result.code === 0 && isStoreChatGPT(exe) && fs.existsSync(exe) ? exe : undefined;
+}
+
+function isStoreChatGPT(exe: string): boolean {
+  return /^[a-z]:\\(?:Program Files\\)?WindowsApps\\OpenAI\.(?:ChatGPT-Desktop|Codex)_[\d.]+_(?:x64|arm64|x86|neutral)__2p2nqsd0c76g0\\(?:app\\)?ChatGPT\.exe$/i.test(exe);
+}
+
+export async function detectCommonDesktopApps(): Promise<DetectedDesktopApp[]> {
   if (!IS_WINDOWS) {
     return [];
   }
@@ -45,6 +72,7 @@ export function detectCommonDesktopApps(): DetectedDesktopApp[] {
   const programFilesX86 = process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)';
   const sysRoot = process.env.SystemRoot || 'C:\\Windows';
 
+  const storeChatGPT = await findStoreChatGPT();
   const candidates: Array<{
     id: string;
     name: string;
@@ -84,6 +112,18 @@ export function detectCommonDesktopApps(): DetectedDesktopApp[] {
       paths: [
         path.join(localAppData, 'Programs', 'Antigravity', 'Antigravity.exe'),
         path.join(programFiles, 'Antigravity', 'Antigravity.exe'),
+        path.join(programFilesX86, 'Antigravity', 'Antigravity.exe'),
+        path.join(localAppData, 'Antigravity', 'Antigravity.exe'),
+      ],
+    },
+    {
+      id: 'chatgpt',
+      name: 'ChatGPT',
+      category: 'chat',
+      suggestedMode: 'chromiumArgs',
+      paths: [
+        ...(storeChatGPT ? [storeChatGPT] : []),
+        path.join(localAppData, 'Programs', 'ChatGPT', 'ChatGPT.exe'),
       ],
     },
     {
@@ -170,6 +210,7 @@ export function detectCommonDesktopApps(): DetectedDesktopApp[] {
       paths: [
         path.join(programFilesX86, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
         path.join(programFiles, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+        path.join(localAppData, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
       ],
     },
   ];
@@ -202,14 +243,22 @@ function resolveIsolatedAppProfileDir(appId: string): string {
  * (and Chromium/Electron `--proxy-server` flags when applicable).
  * Does NOT modify Windows system proxy settings or affect any other running application.
  */
-export function launchProxiedApp(
+export async function launchProxiedApp(
   appProfile: ProxiedAppProfile,
   node: Pick<NodeProfile, 'mode' | 'localPort' | 'engine'>,
-  fallbackActive = false
-): ActionResult {
-  const resolvedExe = expandWindowsEnvVars(appProfile.exePath.trim());
+  fallbackActive = false,
+  guard?: {
+    target: ProxyTarget;
+    inspect: (exe: string, dir: string | undefined, proxy: string) => Promise<string>;
+    valid: () => boolean;
+  }
+): Promise<ActionResult> {
+  let resolvedExe = expandWindowsEnvVars(appProfile.exePath.trim());
   if (!resolvedExe) {
     return { ok: false, message: '请先指定要代理启动的程序路径（.exe）' };
+  }
+  if (IS_WINDOWS && isStoreChatGPT(resolvedExe) && !fs.existsSync(resolvedExe)) {
+    resolvedExe = (await findStoreChatGPT()) ?? resolvedExe;
   }
   if (!fs.existsSync(resolvedExe)) {
     return { ok: false, message: `找不到可执行文件：${resolvedExe}` };
@@ -225,6 +274,24 @@ export function launchProxiedApp(
     fallbackActive,
     isolatedProfileDir,
   });
+
+  if (guard) {
+    const state = await guard.inspect(resolvedExe, isolatedProfileDir, spec.httpProxyUrl);
+    if (state === 'unknown') return { ok: false, message: '无法核实已有实例，已取消启动。请检查进程查询权限。' };
+    if (state === 'conflict' || (state === 'matched' && guard.target.id === 'chatgpt')) {
+      return { ok: false, message: '请先从托盘退出 ' + appProfile.name + (isolatedProfileDir ? ' 的专用实例' : '') + '，再单独启动。已有窗口未关闭。' };
+    }
+    if (!guard.valid()) return { ok: false, message: '隧道或代理模式已变化，请重新启动入口。' };
+    if (!spec.args.includes('--disable-quic')) spec.args.push('--disable-quic');
+    // The local relay bridges HTTP CONNECT even for SOCKS-backed nodes.
+    spec.envPatch.ALL_PROXY = spec.envPatch.all_proxy = spec.httpProxyUrl;
+    if (guard.target.id === 'antigravity') {
+      spec.envPatch.grpc_proxy = spec.httpProxyUrl;
+      spec.envPatch.no_grpc_proxy = spec.envPatch.NO_PROXY;
+      spec.args.push('--new-window');
+    }
+    if (guard.target.kind === 'browser') spec.args.push('--no-first-run', '--no-default-browser-check', '--new-window');
+  }
 
   const resolvedCwd = appProfile.cwd?.trim()
     ? expandWindowsEnvVars(appProfile.cwd.trim())
@@ -249,8 +316,25 @@ export function launchProxiedApp(
       cwd: effectiveCwd,
       env: childEnv,
     });
+    // spawn() also reports access denied and missing executables asynchronously.
+    await once(child, 'spawn');
     child.unref();
 
+    if (guard) {
+      let matched = false;
+      for (const delay of [350, 850, 1400]) {
+        await new Promise(resolve => setTimeout(resolve, delay));
+        if (!guard.valid()) break;
+        const state = await guard.inspect(resolvedExe, isolatedProfileDir, spec.httpProxyUrl);
+        if (state === 'matched') { matched = true; break; }
+        if (state === 'conflict') break;
+      }
+      if (!matched || !guard.valid()) {
+        const message = appProfile.name + ' 已发起启动，但未确认代理实例。请检查程序策略、隧道或已有窗口。';
+        logger.warn('clientA', message);
+        return { ok: false, message };
+      }
+    }
     const modeDesc =
       spec.effectiveMode === 'chromiumArgs'
         ? '环境变量 + Chromium/Electron --proxy-server'
@@ -258,12 +342,12 @@ export function launchProxiedApp(
 
     logger.success(
       'clientA',
-      `已定向代理启动「${appProfile.name}」(${path.basename(resolvedExe)}) -> ${spec.httpProxyUrl} [${modeDesc}]（系统与其他应用未受影响）`
+      `已定向代理启动「${appProfile.name}」(${path.basename(resolvedExe)}) -> ${spec.httpProxyUrl} [${modeDesc}]`
     );
 
     return {
       ok: true,
-      message: `已定向代理启动「${appProfile.name}」（仅该进程走 127.0.0.1:${node.localPort}，系统与其他应用不受影响）`,
+      message: `已定向代理启动「${appProfile.name}」（已传入代理 127.0.0.1:${node.localPort}）`,
     };
   } catch (err) {
     const msg = `启动「${appProfile.name}」失败: ${(err as Error).message}`;

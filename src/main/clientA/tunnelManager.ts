@@ -147,6 +147,10 @@ class TunnelManager {
     this.customHysteriaPath = (binPath || '').trim();
   }
 
+  public getRelayHost(): string | undefined {
+    return this.activeNode?.host;
+  }
+
   public getStatus(): TunnelStatus {
     return {
       ...this.status,
