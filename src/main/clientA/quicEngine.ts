@@ -410,7 +410,8 @@ export class QuicTunnelEngine {
       if (parsed.isConnected) {
         connectedLogged = true;
       }
-      if (parsed.isErrorLike) {
+      // A single destination can time out while the QUIC session stays healthy.
+      if (parsed.isErrorLike && !parsed.isStreamError) {
         this.lastOutput = parsed.message.replace(/^\[QUIC\]\s*/, '');
       }
       logger.add(parsed.level, 'tunnel', parsed.message);

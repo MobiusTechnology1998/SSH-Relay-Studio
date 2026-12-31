@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import type { LogEntry } from '../../shared/types';
+import { summarizeLogs } from '../../shared/logSummary';
 import { IconTerminal } from './Icons';
 
 interface LogDrawerProps {
@@ -26,14 +27,11 @@ export const LogDrawer: React.FC<LogDrawerProps> = ({
   const bodyRef = useRef<HTMLDivElement | null>(null);
   const [onlyIssues, setOnlyIssues] = useState(false);
 
-  const issueCount = useMemo(
-    () => logs.filter((l) => l.level === 'warn' || l.level === 'error').length,
-    [logs]
-  );
+  const { rows, warnings, errors } = useMemo(() => summarizeLogs(logs), [logs]);
 
   const visibleLogs = useMemo(
-    () => (onlyIssues ? logs.filter((l) => l.level === 'warn' || l.level === 'error') : logs),
-    [logs, onlyIssues]
+    () => (onlyIssues ? rows.filter((l) => l.level === 'warn' || l.level === 'error') : rows),
+    [rows, onlyIssues]
   );
 
   useEffect(() => {
@@ -51,9 +49,14 @@ export const LogDrawer: React.FC<LogDrawerProps> = ({
           <span className="badge badge-neutral" style={{ padding: '1px 7px', fontSize: 11 }}>
             {visibleLogs.length} 条
           </span>
-          {issueCount > 0 && (
-            <span className="badge badge-warning" style={{ padding: '1px 7px', fontSize: 11 }}>
-              异常 {issueCount}
+          {warnings > 0 && (
+            <span className="badge badge-warn" title="同一目标 60 秒内的同类连接超时合并显示" style={{ padding: '1px 7px', fontSize: 11 }}>
+              告警 {warnings}
+            </span>
+          )}
+          {errors > 0 && (
+            <span className="badge badge-danger" style={{ padding: '1px 7px', fontSize: 11 }}>
+              错误 {errors}
             </span>
           )}
         </div>
@@ -66,8 +69,8 @@ export const LogDrawer: React.FC<LogDrawerProps> = ({
               >
                 {onlyIssues ? '显示全部' : '仅看告警/错误'}
               </button>
-              <button className="btn btn-sm btn-ghost" onClick={onCopyAll}>
-                复制日志
+              <button className="btn btn-sm btn-ghost" onClick={onCopyAll} title="包含合并前的每条记录">
+                复制原始日志
               </button>
               <button className="btn btn-sm btn-ghost" onClick={onClear}>
                 清空

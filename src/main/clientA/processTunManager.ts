@@ -21,6 +21,7 @@ import type {
 } from '../../shared/types';
 import { logger } from '../logger';
 import { createAppRouteTrace } from './appRouteTrace';
+import { createTunIssueParser } from './tunIssues';
 import { ChildDiscovery, writeChildRules } from './childDiscovery';
 import { LoginProbe } from './loginProbe';
 import { checkRelayRoute } from './relayRoute';
@@ -319,6 +320,7 @@ export class ProcessTunManager {
         matchCodexName,
         probe: this.loginProbe,
       });
+      const parseIssue = createTunIssueParser();
       const handleTunLine = (rawLine: string) => {
         if (epoch !== this.sessionEpoch) return;
         const line = stripAnsi(rawLine).trim();
@@ -334,11 +336,8 @@ export class ProcessTunManager {
         if (lower.includes('sing-box started')) {
           finish({ ok: true });
         }
-        if (lower.includes('fatal')) {
-          logger.error('clientA', `[sing-box] ${line}`);
-        } else if (lower.includes('error')) {
-          logger.warn('clientA', `[sing-box] ${line}`);
-        }
+        const issue = parseIssue(line);
+        if (issue) logger[issue.level]('clientA', issue.message);
       };
       const stdoutSplitter = createLineSplitter(handleTunLine);
       const stderrSplitter = createLineSplitter(handleTunLine);

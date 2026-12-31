@@ -417,7 +417,14 @@ export function buildSingBoxTunConfig(
   const entries = discoveryEntries(activeRules);
   const childrenFile = entries.length ? options?.childrenFile : undefined;
   const childMatch = { rule_set: ['entry-children'] };
-  const dnsRules: Array<Record<string, unknown>> = [];
+  // Some Windows DNS-SD probes contain a binary final label (C0 01).
+  // Keep this exact PTR probe local without swallowing valid discovery zones.
+  const dnsRules: Array<Record<string, unknown>> = [{
+    query_type: ['PTR'],
+    domain_regex: ['(?i)^lb\\._dns-sd\\._udp\\.\\\\192\\\\001\\.?$'],
+    action: 'predefined',
+    rcode: 'NOERROR',
+  }];
   if (system) {
     dnsRules.push({ process_name: [...PROTECTED_RELAY_PROCESS_NAMES], action: 'route', server: 'dns-local' });
     if (node.host && !relayHostRoute(node.host, true)) {

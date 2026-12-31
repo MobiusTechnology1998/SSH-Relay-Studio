@@ -149,18 +149,18 @@ describe('singBoxConfig', () => {
       server_port: 53,
       detour: 'relay-proxy',
     });
-    expect(cfg.dns.rules.length).toBe(6);
-    expect(cfg.dns.rules[0]).toMatchObject({
-      query_type: ['AAAA'],
-      action: 'predefined',
-      rcode: 'NOERROR',
-    });
+    expect(cfg.dns.rules.length).toBe(7);
     expect(cfg.dns.rules[1]).toMatchObject({
       query_type: ['AAAA'],
       action: 'predefined',
       rcode: 'NOERROR',
     });
     expect(cfg.dns.rules[2]).toMatchObject({
+      query_type: ['AAAA'],
+      action: 'predefined',
+      rcode: 'NOERROR',
+    });
+    expect(cfg.dns.rules[3]).toMatchObject({
       action: 'route',
       server: 'dns-remote',
     });
@@ -200,8 +200,23 @@ describe('singBoxConfig', () => {
     expect(cfg.inbounds[0].address).toEqual(['172.19.0.1/30', 'fdfe:dcba:9876::1/126']);
     expect(cfg.inbounds[0].route_exclude_address).toContain('::1/128');
     expect(cfg.inbounds[0].route_exclude_address).toContain('fc00::/7');
-    expect(cfg.dns.rules.some((r) => r.action === 'predefined')).toBe(false);
-    expect(cfg.dns.rules.length).toBe(3);
+    expect(cfg.dns.rules.slice(1).some((r) => r.action === 'predefined')).toBe(false);
+    expect(cfg.dns.rules.length).toBe(4);
+  });
+
+  it.each(['selected', 'system'] as const)('short-circuits only the binary DNS-SD PTR in %s mode', scope => {
+    const cfg = JSON.parse(buildSingBoxTunConfig(
+      { mode: 'socks5', localPort: 1080, engine: 'hysteria2' },
+      { ...getDefaultProcessTunPrefs(), scope }
+    ).configJson);
+    const rule = cfg.dns.rules[0];
+    expect(rule).toMatchObject({ query_type: ['PTR'], action: 'predefined', rcode: 'NOERROR' });
+    const matches = new RegExp(rule.domain_regex[0].replace(/^\(\?i\)/, ''), 'i');
+    expect(matches.test('lb._dns-sd._udp.\\192\\001.')).toBe(true);
+    expect(matches.test('LB._dns-sd._udp.\\192\\001')).toBe(true);
+    expect(matches.test('lb._dns-sd._udp.local.')).toBe(false);
+    expect(matches.test('lb._dns-sd._udp.example.org')).toBe(false);
+    expect(matches.test('4.3.2.1.in-addr.arpa')).toBe(false);
   });
 
   it('allows native UDP/QUIC when using Hysteria 2 engine and uses HTTP outbound in localForward mode', () => {

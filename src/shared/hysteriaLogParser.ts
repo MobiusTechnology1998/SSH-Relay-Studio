@@ -5,6 +5,7 @@ export interface ParsedHysteriaLog {
   message: string;
   isConnected?: boolean;
   isErrorLike?: boolean;
+  isStreamError?: boolean;
 }
 
 /**
@@ -220,6 +221,7 @@ export function parseHysteriaLogLine(
     return {
       level: baseLevel === 'info' && isErrorLike ? 'warn' : baseLevel,
       message: `[QUIC] ${detail}`,
+      ...(/^(?:socks5 |http )?(?:tcp|udp) error$/.test(lowerMsg) ? { isStreamError: true } : {}),
       isErrorLike,
     };
   }
