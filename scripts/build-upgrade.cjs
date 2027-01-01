@@ -14,7 +14,7 @@ module.exports = async function buildUpgrade({ outDir, artifactPaths }) {
   zip.append(fs.createReadStream(bundle), { name: 'resources/app.asar' });
   zip.append([
     'SSH Relay Studio ' + version + ' · Windows x64 升级补丁',
-    '适用于 1.5.x 或 1.6.x 的解压版和 1.7.0 候选版。初次安装、安装版或单文件版请使用完整包。',
+    '适用于 1.5.x、1.6.x 和 1.7.x 的旧版解压包。初次安装、安装版或单文件版请使用完整包。',
     '1. 在系统托盘中彻底退出 SSH Relay Studio。',
     '2. 在原程序目录备份 resources\\app.asar，使用此压缩包中的同名文件替换它。保留其他文件。',
     '3. 重新启动后检查日志中的版本号。回退时彻底退出再恢复备份。',

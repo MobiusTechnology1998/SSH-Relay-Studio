@@ -120,6 +120,7 @@ export interface ChildDiscoveryStatus {
 }
 
 export interface ProcessTunStatus {
+  startupDetail?: string;
   scope?: CaptureScope;
   discovery?: ChildDiscoveryStatus;
   appliedFingerprint?: string;
@@ -452,4 +453,5 @@ export interface ActionResult<T = void> {
   ok: boolean;
   message: string;
   data?: T;
+  cancelled?: boolean;
 }

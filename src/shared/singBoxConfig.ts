@@ -8,6 +8,7 @@ import type {
 } from './types';
 
 export const DEFAULT_PROCESS_TUN_INTERFACE = 'ssh-relay-tun';
+export const PROCESS_TUN_IPV4 = '172.19.0.1';
 export const DEFAULT_REMOTE_DNS_SERVER = '1.1.1.1';
 export const DEFAULT_PROCESS_TUN_MTU = 1400;
 
@@ -628,9 +629,8 @@ export function buildSingBoxTunConfig(
     });
   }
 
-  const tunAddresses = enableIpv6Tun
-    ? ['172.19.0.1/30', 'fdfe:dcba:9876::1/126']
-    : ['172.19.0.1/30'];
+  const tunAddresses = [PROCESS_TUN_IPV4 + '/30'];
+  if (enableIpv6Tun) tunAddresses.push('fdfe:dcba:9876::1/126');
 
   const routeExcludeAddresses = enableIpv6Tun
     ? [
@@ -744,9 +744,18 @@ export function parseSingBoxVersion(output: string): string | null {
   return fallback ? fallback[1] : null;
 }
 
+// Wintun reports both errors together while Windows removes a stale device.
+// A name collision by itself can belong to another active application.
+export function isTransientTunConflict(output: string): boolean {
+  return /configure tun interface:\s*\(create adapter:\s*(?:Cannot create a file when that file already exists\.|当文件已存在时，无法创建该文件。)\s*\|\s*open existing adapter:\s*(?:Element not found\.|找不到元素。)\)/i.test(output);
+}
+
 export function diagnoseSingBoxError(output: string): string | null {
   const lower = output.toLowerCase();
   if (!lower.trim()) return null;
+  if (isTransientTunConflict(output)) {
+    return 'Windows 提示同名 Wintun 网卡已存在，但无法打开。请稍候再试，若仍失败，请检查是否有其他程序占用同名网卡。';
+  }
 
   if (
     lower.includes('access is denied') ||

@@ -110,6 +110,7 @@ export const ClientProcessTun: React.FC<ClientProcessTunProps> = ({
   onNavigate,
 }) => {
   const [busy, setBusy] = useState(false);
+  const [stopping, setStopping] = useState(false);
   const [discovering, setDiscovering] = useState(false);
   const [related, setRelated] = useState<RelatedApp[]>([]);
   const [discoveryMessage, setDiscoveryMessage] = useState('');
@@ -229,15 +230,20 @@ export const ClientProcessTun: React.FC<ClientProcessTunProps> = ({
   };
 
   const handleToggleTun = async () => {
-    setBusy(true);
-    try {
-      if (isTunRunning) {
+    if (isTunRunning) {
+      setStopping(true);
+      try {
         const res = await window.relayApi.stopProcessTun();
         onNotify(res.ok ? 'info' : 'error', res.message);
-      } else {
-        const res = await window.relayApi.startProcessTun(tunnelStatus.nodeId ?? undefined, scope);
-        onNotify(res.ok ? 'success' : 'error', res.message);
+      } finally {
+        setStopping(false);
       }
+      return;
+    }
+    setBusy(true);
+    try {
+      const res = await window.relayApi.startProcessTun(tunnelStatus.nodeId ?? undefined, scope);
+      if (!res.cancelled) onNotify(res.ok ? 'success' : 'error', res.message);
     } finally {
       setBusy(false);
     }
@@ -247,7 +253,7 @@ export const ClientProcessTun: React.FC<ClientProcessTunProps> = ({
     setBusy(true);
     try {
       const res = await window.relayApi.reloadProcessTun(tunnelStatus.nodeId ?? undefined, scope);
-      onNotify(res.ok ? 'success' : 'error', res.message);
+      if (!res.cancelled) onNotify(res.ok ? 'success' : 'error', res.message);
     } finally {
       setBusy(false);
     }
@@ -460,7 +466,8 @@ export const ClientProcessTun: React.FC<ClientProcessTunProps> = ({
   const modes = { selected: '自动捕获', launch: '单独启动', system: '系统全局' } as const;
   const runningScope = processTunStatus.scope ?? 'selected';
   const switching = isTunRunning && runningScope !== scope;
-  const locked = busy || processTunStatus.state === 'starting';
+  const starting = processTunStatus.state === 'starting';
+  const locked = busy || starting || stopping;
   const empty = view === 'selected' && !effectiveMatchers.processNames.length && !effectiveMatchers.pathRegexes.length;
   const extra = rules.filter(rule => rule.enabled && !PROXY_TARGETS.some(t => targetRule(t, rules) === rule));
 
@@ -479,14 +486,16 @@ export const ClientProcessTun: React.FC<ClientProcessTunProps> = ({
         <div className="row-between proxy-control">
           <div>
             <strong role="status">{isTunRunning
-              ? modes[runningScope] + (processTunStatus.state === 'starting' ? ' · 启动中' : ' · 运行中')
+              ? modes[runningScope] + ' · ' + (starting ? processTunStatus.startupDetail || '启动中' : '运行中')
               : launching ? '选择启动入口' : '透明代理未开启'}</strong>
             <small>{launching ? (isTunRunning ? '先停止透明代理，再单独启动应用。' : '只为从这里启动的实例设置代理。')
               : view === 'system' ? '通过虚拟网卡代理整机公网流量。'
               : '从任意入口打开所选应用，自动跟踪子进程。'}</small>
           </div>
           <div className="row-wrap">
-            {isTunRunning && <button className="btn btn-sm btn-danger" disabled={locked} onClick={handleToggleTun}>停止透明代理</button>}
+            {isTunRunning && <button className="btn btn-sm btn-danger" disabled={stopping || (busy && !starting)} onClick={handleToggleTun}>
+              {stopping ? '正在停止' : starting ? '取消启动' : '停止透明代理'}
+            </button>}
             {!launching && (!isTunRunning || configPendingReload || switching) &&
               <button className="btn btn-primary" disabled={locked || empty || !isTunnelConnected || needsAdmin || !singBoxReady}
                 onClick={isTunRunning ? handleReloadTun : handleToggleTun}>

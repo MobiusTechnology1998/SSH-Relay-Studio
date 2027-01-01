@@ -4,12 +4,12 @@ import fs from 'fs';
 import { lookup } from 'node:dns/promises';
 import { isIP } from 'node:net';
 import path from 'path';
-import { decodeSshOutputChunk } from '../../shared/commandBuilders';
-import { createLineSplitter, stripAnsi } from '../../shared/hysteriaLogParser';
+import { monitorTun, RETRY_DELAYS_MS, tunInterfaceState, waitForRetry } from './tunStartup';
 import {
   buildSingBoxTunConfig,
   DEFAULT_PROCESS_TUN_INTERFACE,
   diagnoseSingBoxError,
+  isTransientTunConflict,
   discoveryEntries,
   tunFingerprint,
 } from '../../shared/singBoxConfig';
@@ -29,17 +29,15 @@ import { inspectSingBoxBinary } from '../platform/binaryMgr';
 import { checkIsAdmin } from '../platform/privilege';
 import { execCmd, isLocalPortListening, IS_WINDOWS } from '../platform/shell';
 
-const STARTUP_WAIT_TIMEOUT_MS = 10_000;
-
 async function terminateProcessTree(child: ChildProcess | null): Promise<void> {
-  if (!child || !child.pid) return;
+  if (!child?.pid || child.exitCode != null || child.signalCode != null) return;
   const pid = child.pid;
   try {
     if (IS_WINDOWS) {
       // Try polite termination first so sing-box can cleanly tear down Wintun routes
       await execCmd('taskkill', ['/T', '/PID', String(pid)], { timeoutMs: 2500 });
       await new Promise((r) => setTimeout(r, 250));
-      if (child.exitCode === null) {
+      if (child.exitCode === null && child.signalCode == null) {
         await execCmd('taskkill', ['/F', '/T', '/PID', String(pid)], { timeoutMs: 4000 });
       }
     } else {
@@ -63,7 +61,8 @@ export class ProcessTunManager {
   private sessionEpoch = 0;
   private preflightId = 0;
   private listeners = new Set<(status: ProcessTunStatus) => void>();
-  private recentOutput = '';
+  private session?: AbortController;
+  private resumeTimer?: NodeJS.Timeout;
   private relayHost?: string;
   private appliedPrefs?: ProcessTunPrefs;
 
@@ -140,6 +139,7 @@ export class ProcessTunManager {
       ...this.status,
       ...patch,
     };
+    if (this.status.state !== 'starting') delete this.status.startupDetail;
     const snapshot = this.getStatus();
     for (const cb of this.listeners) {
       try {
@@ -181,10 +181,10 @@ export class ProcessTunManager {
     const request = ++this.preflightId;
     const before = this.sessionEpoch;
     const stale = () => before !== this.sessionEpoch || request !== this.preflightId;
-    const cancelled = () => ({ ok: false, message: '透明代理启动已取消', data: this.getStatus() });
+    const cancelled = () => ({ ok: false, cancelled: true, message: '透明代理启动已取消', data: this.getStatus() });
     const system = prefs.scope === 'system';
     const scope = system ? 'system' : 'selected';
-    if (!this.isRunning()) this.emit({ state: 'starting', scope, lastError: null, diagnosticHint: null });
+    if (!this.isRunning()) this.emit({ state: 'starting', startupDetail: '检查配置', scope, lastError: null, diagnosticHint: null });
     const fail = (error: string, hint: string | null = null) => {
       if (stale()) return cancelled();
       const active = this.status.state === 'running';
@@ -241,7 +241,9 @@ export class ProcessTunManager {
       return { ok: false, message, data: this.getStatus() };
     }
 
-    this.recentOutput = '';
+    const session = new AbortController();
+    this.session = session;
+    const { signal } = session;
 
     this.relayHost = node.host;
     this.appliedPrefs = prefs;
@@ -283,33 +285,34 @@ export class ProcessTunManager {
       logger.info('clientA', `已将中转节点 ${built.relayExclusion} 写入 TUN 排除列表`);
     }
 
+    const failLaunch = (detail: string) => {
+      session.abort();
+      this.child = null;
+      this.appliedPrefs = undefined;
+      this.loginProbe?.clear();
+      this.loginProbe = undefined;
+      const hint = diagnoseSingBoxError(detail);
+      const short = detail.split(/\r?\n/).slice(-3).join(' | ');
+      logger.error('clientA', '透明代理启动失败 · ' + short);
+      this.emit({ state: 'error', pid: null, lastError: short, diagnosticHint: hint });
+      return { ok: false, message: hint || '启动失败 · ' + short, data: this.getStatus() };
+    };
+
     let child: ChildProcess;
-    try {
-      child = spawn(bin.path, ['run', '-c', cfgPath], {
-        windowsHide: true,
-        stdio: ['ignore', 'pipe', 'pipe'],
-      });
-    } catch (err) {
-      const msg = `拉起 sing-box 失败: ${(err as Error).message}`;
-      logger.error('clientA', msg);
-      this.emit({ state: 'error', lastError: msg, diagnosticHint: null });
-      return { ok: false, message: msg, data: this.getStatus() };
-    }
-
-    this.child = child;
-    this.emit({ pid: child.pid ?? null });
-
-    const startOutcome = await new Promise<{ ok: boolean; errorMsg?: string }>((resolve) => {
-      let settled = false;
-
-      const finish = (res: { ok: boolean; errorMsg?: string }) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(readyFallbackTimer);
-        clearTimeout(hardTimeoutTimer);
-        resolve(res);
-      };
-
+    for (let attempt = 0; ; attempt++) {
+      if (signal.aborted) return cancelled();
+      try {
+        child = spawn(bin.path, ['run', '-c', cfgPath], {
+          windowsHide: true,
+          stdio: ['ignore', 'pipe', 'pipe'],
+        });
+      } catch (err) {
+        return failLaunch('拉起 sing-box 失败 · ' + (err as Error).message);
+      }
+      const current = child;
+      this.child = current;
+      const retry = attempt ? '重试 ' + attempt + '/' + RETRY_DELAYS_MS.length + ' · ' : '';
+      this.emit({ pid: current.pid ?? null, startupDetail: retry + '正在初始化虚拟网卡' });
       this.loginProbe = built.chatGptRouting ? new LoginProbe() : undefined;
       const trace = createAppRouteTrace({
         edgeRouting: built.edgeRouting,
@@ -321,98 +324,55 @@ export class ProcessTunManager {
         probe: this.loginProbe,
       });
       const parseIssue = createTunIssueParser();
-      const handleTunLine = (rawLine: string) => {
-        if (epoch !== this.sessionEpoch) return;
-        const line = stripAnsi(rawLine).trim();
-        if (!line) return;
-        this.recentOutput = `${this.recentOutput}\n${line}`.slice(-4000);
+      const outcome = await monitorTun(current, built.interfaceName, signal, line => {
+        if (this.child !== current) return;
         const route = trace(line);
         if (route) {
           const label = '[' + route.app + '] ' + (route.owner ? route.owner + ' ' : '');
           if (route.direct) logger.warn('clientA', label + '选择直连 → ' + route.target);
           else logger.info('clientA', label + '选择代理 → ' + route.target + '（本地端口 ' + node.localPort + '）');
         }
-        const lower = line.toLowerCase();
-        if (lower.includes('sing-box started')) {
-          finish({ ok: true });
-        }
         const issue = parseIssue(line);
-        if (issue) logger[issue.level]('clientA', issue.message);
-      };
-      const stdoutSplitter = createLineSplitter(handleTunLine);
-      const stderrSplitter = createLineSplitter(handleTunLine);
-
-      child.stdout?.on('data', (chunk: Buffer) => stdoutSplitter.push(decodeSshOutputChunk(chunk)));
-      child.stderr?.on('data', (chunk: Buffer) => stderrSplitter.push(decodeSshOutputChunk(chunk)));
-
-      child.once('error', (err) => {
-        if (epoch !== this.sessionEpoch) return;
-        finish({ ok: false, errorMsg: err.message });
-      });
-
-      child.once('exit', (code, signal) => {
-        stdoutSplitter.flush();
-        stderrSplitter.flush();
-        if (epoch !== this.sessionEpoch) return;
+        if (issue) {
+          const transient = this.status.state === 'starting' && isTransientTunConflict(line);
+          logger[transient ? 'warn' : issue.level]('clientA', issue.message);
+        }
+      }, () => {
+        this.emit({ startupDetail: retry + '等待虚拟网卡就绪' });
+      }, (code, output) => {
+        if (this.child !== current || this.status.state !== 'running') return;
         this.child = null;
+        this.appliedPrefs = undefined;
         this.stopDiscovery();
         this.loginProbe?.clear();
         this.loginProbe = undefined;
-        if (!settled) {
-          finish({
-            ok: false,
-            errorMsg:
-              this.recentOutput.trim() ||
-              `sing-box 意外退出 (code=${code ?? 'null'}, signal=${signal ?? 'none'})`,
-          });
-          return;
-        }
-        // Crashed after running
-        const hint = diagnoseSingBoxError(this.recentOutput);
-        const msg = `进程级透明代理已意外退出 (code=${code ?? 'null'})`;
-        logger.error('clientA', `${msg}${this.recentOutput ? `: ${this.recentOutput.slice(-300)}` : ''}`);
+        const msg = '透明代理已意外退出 (code=' + code + ')';
+        logger.error('clientA', msg + ' ' + output.slice(-300));
         this.emit({
-          state: 'error',
-          pid: null,
-          startedAt: null,
-          lastError: msg,
-          diagnosticHint: hint,
+          state: 'error', pid: null, startedAt: null, appliedFingerprint: undefined,
+          lastError: msg, diagnosticHint: diagnoseSingBoxError(output),
         });
       });
-
-      // If sing-box stays alive for 1.8s without emitting fatal error, treat as started
-      const readyFallbackTimer = setTimeout(() => {
-        if (epoch === this.sessionEpoch && child.exitCode === null) {
-          finish({ ok: true });
-        }
-      }, 1800);
-
-      const hardTimeoutTimer = setTimeout(() => {
-        finish({ ok: false, errorMsg: 'sing-box 启动超时' });
-      }, STARTUP_WAIT_TIMEOUT_MS);
-    });
-
-    if (epoch !== this.sessionEpoch) return cancelled();
-
-    if (!startOutcome.ok) {
-      await terminateProcessTree(this.child);
-      if (epoch !== this.sessionEpoch) return cancelled();
+      if (signal.aborted) return cancelled();
+      if (outcome.ok) {
+        if (current.exitCode != null || current.signalCode != null) return failLaunch('sing-box 启动时退出');
+        break;
+      }
+      const delay = RETRY_DELAYS_MS[attempt];
+      if (!outcome.retry || !delay) {
+        await terminateProcessTree(current);
+        if (signal.aborted) return cancelled();
+        return failLaunch(outcome.detail);
+      }
+      // Only a closed child with the paired Wintun errors can reach this point.
       this.child = null;
-      const errDetail = startOutcome.errorMsg || '未知错误';
-      const hint = diagnoseSingBoxError(errDetail);
-      const shortErr = errDetail.split(/\r?\n/).slice(-3).join(' | ');
-      logger.error('clientA', `进程级透明代理启动失败: ${shortErr}`);
-      this.emit({
-        state: 'error',
-        pid: null,
-        startedAt: null,
-        lastError: shortErr,
-        diagnosticHint: hint,
-      });
-      return { ok: false, message: hint || `启动失败: ${shortErr}`, data: this.getStatus() };
+      this.loginProbe?.clear();
+      this.loginProbe = undefined;
+      const detail = delay / 1000 + ' 秒后重试 ' + (attempt + 1) + '/' + RETRY_DELAYS_MS.length;
+      this.emit({ pid: null, startupDetail: '等待 Windows 释放网卡 · ' + detail });
+      logger.warn('clientA', '同名 Wintun 网卡存在但无法打开，' + detail);
+      await waitForRetry(delay, signal);
     }
-
-    if (this.child !== child || child.exitCode !== null) return cancelled();
     if (IS_WINDOWS && entries.length) {
       this.discovery = new ChildDiscovery(this.childrenFile, entries, discovery => {
         if (epoch !== this.sessionEpoch || this.child !== child) return;
@@ -455,6 +415,9 @@ export class ProcessTunManager {
 
   public async stop(silent = false): Promise<ActionResult<ProcessTunStatus>> {
     const epoch = ++this.sessionEpoch;
+    this.session?.abort();
+    this.session = undefined;
+    clearTimeout(this.resumeTimer);
     this.stopDiscovery();
     this.appliedPrefs = undefined;
     this.loginProbe?.clear();
@@ -485,6 +448,22 @@ export class ProcessTunManager {
       message: '进程级透明代理已停止，虚拟网卡与系统路由已恢复',
       data: this.getStatus(),
     };
+  }
+
+  public handleSystemResume(getConnection: () => { target?: ProcessTunTarget; fallbackActive: boolean }) {
+    clearTimeout(this.resumeTimer);
+    const child = this.child;
+    const request = this.preflightId;
+    if (!IS_WINDOWS || !child || this.status.state !== 'running') return;
+    // Let Windows restore the interface before considering a rebuild.
+    this.resumeTimer = setTimeout(() => {
+      if (this.child !== child || this.status.state !== 'running' || request !== this.preflightId) return;
+      const prefs = this.appliedPrefs;
+      const { target, fallbackActive } = getConnection();
+      if (!prefs || !target || tunInterfaceState(this.status.interfaceName) !== 'missing') return;
+      logger.warn('clientA', '唤醒后虚拟网卡或地址缺失，正在按已生效的规则重建代理。');
+      void this.reload(target, prefs, fallbackActive);
+    }, 5000);
   }
 
   public async reload(

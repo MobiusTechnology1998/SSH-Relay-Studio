@@ -680,6 +680,10 @@ if (!gotLock) {
     // Proactively verify or rebuild tunnel on OS wake from sleep/hibernate
     powerMonitor.on('resume', () => {
       tunnelManager.handleSystemResume();
+      processTunManager.handleSystemResume(() => {
+        const status = tunnelManager.getStatus();
+        return { target: liveTarget(status, tunnelManager.getRelayHost()), fallbackActive: status.fallbackActive };
+      });
     });
 
     // Forward live tunnel status & logs to renderer + tray
