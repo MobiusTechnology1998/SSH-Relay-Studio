@@ -10,7 +10,8 @@ export function getDefaultSettings(): AppSettings {
     nodes: [],
     activeNodeId: null,
     autoStart: false,
-    autoConnectOnLaunch: false,
+    autoConnectOnLaunch: true,
+    autoCaptureOnLaunch: true,
     minimizeToTray: true,
     browser: {
       selectedBrowser: 'edge',

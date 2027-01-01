@@ -6,6 +6,7 @@ import {
   upsertNodeFromPairing,
 } from '../../../shared/commandBuilders';
 import { decodePairingToken } from '../../../shared/pairingCodec';
+import { collectEffectiveProcessMatchers } from '../../../shared/singBoxConfig';
 import type {
   AppSettings,
   EnvironmentInfo,
@@ -35,6 +36,77 @@ interface ClientDashboardProps {
   onRefreshEnv: () => Promise<void>;
   onNotify: (type: 'success' | 'error' | 'warn' | 'info', msg: string) => void;
   onNavigate: (tab: string) => void;
+}
+
+type CaptureProps = Pick<ClientDashboardProps, 'envInfo' | 'settings' | 'tunnelStatus' |
+  'processTunStatus' | 'onNotify' | 'onNavigate'>;
+
+export function DashboardCapture({ envInfo, settings, tunnelStatus, processTunStatus: tun, onNotify, onNavigate }: CaptureProps) {
+  const [starting, setStarting] = useState(false);
+  const [stopping, setStopping] = useState(false);
+  const pending = tun.state === 'starting';
+  const active = pending || tun.state === 'running';
+  const connected = tunnelStatus.state === 'connected' && !!tunnelStatus.nodeId;
+  const needsAdmin = envInfo?.isWindows && !envInfo.isAdmin;
+  const count = collectEffectiveProcessMatchers(settings.processTun.rules).activeRuleCount;
+  const blocked = needsAdmin ? '需要管理员权限'
+    : !envInfo?.singBoxClient.installed ? '请在代理中心安装 sing-box 内核'
+    : !count ? '请在代理中心选择应用'
+    : !connected ? '隧道连接后可开启'
+    : '';
+  const mode = tun.scope === 'system' ? '系统全局' : '自动捕获';
+  const label = pending ? tun.startupDetail || '启动中'
+    : active ? mode + ' · 运行中' : tun.state === 'error' ? '启动或运行异常' : '未开启';
+  const detail = pending ? '正在启动' + mode
+    : active ? tun.scope === 'system' ? '正在代理整机公网流量' : tun.activeRuleCount + ' 条应用规则已生效'
+    : blocked || tun.diagnosticHint || tun.lastError || '按已选应用开启 · ' + count + ' 条规则';
+
+  async function toggle() {
+    const setPending = active ? setStopping : setStarting;
+    setPending(true);
+    try {
+      const result = active
+        ? await window.relayApi.stopProcessTun()
+        : await window.relayApi.startProcessTun(tunnelStatus.nodeId ?? undefined, 'selected');
+      if (!result.cancelled) onNotify(result.ok ? active ? 'info' : 'success' : 'error', result.message);
+    } catch (error) {
+      onNotify('error', (error as Error).message);
+    } finally {
+      setPending(false);
+    }
+  }
+
+  return (
+    <section className="card row-between proxy-control dashboard-capture" aria-label="透明代理控制">
+      <div>
+        <div className="row-wrap" role="status">
+          <h3 className="card-title"><IconShield size={16} />透明代理</h3>
+          <StatusBadge label={label} variant={pending ? 'warn' : active ? 'success' : tun.state === 'error' ? 'danger' : 'neutral'} />
+        </div>
+        <small title={detail}>{detail}</small>
+      </div>
+      <div className="row-wrap">
+        <button className="btn" onClick={() => onNavigate('processTun')}>代理中心</button>
+        {needsAdmin && !active ? (
+          <button className="btn btn-primary" onClick={async () => {
+            setStarting(true);
+            try {
+              const result = await window.relayApi.relaunchAsAdmin('clientA');
+              onNotify(result.ok ? 'info' : 'error', result.message);
+            } finally {
+              setStarting(false);
+            }
+          }} disabled={starting}>以管理员身份重启</button>
+        ) : (
+          <button className={'btn ' + (active ? 'btn-danger' : 'btn-primary')}
+            disabled={stopping || (!active && (starting || !!blocked))} onClick={toggle}>
+            <IconPower size={16} />
+            {stopping ? '正在停止' : pending ? '取消启动' : active ? '停止透明代理' : '开启透明代理'}
+          </button>
+        )}
+      </div>
+    </section>
+  );
 }
 
 function formatDuration(sinceMs: number | null, nowMs: number): string {
@@ -462,6 +534,9 @@ export const ClientDashboard: React.FC<ClientDashboardProps> = ({
             </div>
           </div>
 
+          <DashboardCapture envInfo={envInfo} settings={settings} tunnelStatus={tunnelStatus}
+            processTunStatus={processTunStatus} onNotify={onNotify} onNavigate={onNavigate} />
+
           {/* In-Place Missing QUIC Client Kernel Banner */}
           {missingQuicClient && (
             <div className="callout callout-warn row-between" style={{ gap: 12 }}>
@@ -593,14 +668,6 @@ export const ClientDashboard: React.FC<ClientDashboardProps> = ({
             </div>
           </div>
 
-          <div className="card row-between">
-            <strong>代理中心</strong>
-            <div className="row-wrap">
-              {processTunStatus.state === 'running' &&
-                <StatusBadge variant="success" label={processTunStatus.scope === 'system' ? '系统全局' : '自动捕获 · ' + processTunStatus.activeRuleCount + ' 条规则'} />}
-              <button className="btn btn-sm" onClick={() => onNavigate('processTun')}>选择模式与应用 →</button>
-            </div>
-          </div>
           {/* Per-worker Multi-Tunnel Pool Telemetry */}
           {tunnelStatus.workers.length > 0 && (
             <div className="card stack-sm">
@@ -702,7 +769,7 @@ export const ClientDashboard: React.FC<ClientDashboardProps> = ({
                     <IconShield size={16} />
                     常驻与自启动行为
                   </h3>
-                  <p className="card-subtitle">开机静默后台守护，关闭窗口保持不断线</p>
+                  <p className="card-subtitle">启动时会请求管理员权限，允许后可开启透明代理</p>
                 </div>
               </div>
 
@@ -722,6 +789,16 @@ export const ClientDashboard: React.FC<ClientDashboardProps> = ({
                   onChange={(e) => onUpdateSettings({ autoConnectOnLaunch: e.target.checked })}
                 />
                 <span>应用启动后自动连接当前节点</span>
+              </label>
+
+              <label className="checkbox-row">
+                <input
+                  type="checkbox"
+                  checked={settings.autoConnectOnLaunch && settings.autoCaptureOnLaunch}
+                  disabled={!settings.autoConnectOnLaunch}
+                  onChange={(e) => onUpdateSettings({ autoCaptureOnLaunch: e.target.checked })}
+                />
+                <span>启动时隧道连接成功后自动开启透明代理（仅已选应用）</span>
               </label>
 
               <label className="checkbox-row">

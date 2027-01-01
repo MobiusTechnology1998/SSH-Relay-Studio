@@ -14,16 +14,30 @@ export async function checkIsAdmin(forceRefresh = false): Promise<boolean> {
   if (cachedAdminStatus !== null && !forceRefresh) {
     return cachedAdminStatus;
   }
-  const res = await execCmd('net', ['session'], { timeoutMs: 4000 });
-  cachedAdminStatus = res.code === 0;
+  // Check the current access token even when the Windows Server service is off.
+  const res = await runPowerShell(
+    '$identity = [Security.Principal.WindowsIdentity]::GetCurrent(); ' +
+    '([Security.Principal.WindowsPrincipal]::new($identity)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)',
+    5000
+  );
+  const result = res.stdout.trim().toLowerCase();
+  cachedAdminStatus = res.code === 0 && (result === 'true' || result === 'false')
+    ? result === 'true'
+    : (await execCmd('net.exe', ['session'], { timeoutMs: 4000 })).code === 0;
   return cachedAdminStatus;
 }
 
-/**
- * Relaunches the current Electron application with UAC Administrator elevation,
- * preserving the selected role (`--role=serverB`) so the user lands directly on Device B.
- */
-export async function relaunchAsAdmin(targetRole: 'serverB' | 'clientA' = 'serverB'): Promise<ActionResult> {
+// The portable launcher requests elevation itself, before extracting Electron.
+// Installed and ZIP builds use RunAs so existing login items and ASAR upgrades
+// work without replacing the executable or changing Windows UAC settings.
+export async function elevateOnLaunch(): Promise<ActionResult | undefined> {
+  if (!IS_WINDOWS || !app.isPackaged || process.argv.includes('--elevated-relaunch')) return;
+  if (await checkIsAdmin()) return;
+  const role = process.argv.find(arg => arg === '--role=serverB' || arg === '--role=clientA');
+  return relaunchAsAdmin(role === '--role=serverB' ? 'serverB' : role ? 'clientA' : undefined);
+}
+
+export async function relaunchAsAdmin(targetRole?: 'serverB' | 'clientA'): Promise<ActionResult> {
   if (!IS_WINDOWS) {
     return {
       ok: false,
@@ -36,16 +50,18 @@ export async function relaunchAsAdmin(targetRole: 'serverB' | 'clientA' = 'serve
 
   // In dev mode (electron.exe <appPath>), preserve the app path argument
   if (!app.isPackaged && process.argv.length > 1) {
-    args.push(process.argv[1]);
+    args.push('"' + app.getAppPath() + '"');
   }
-  args.push(`--role=${targetRole}`, '--elevated-relaunch');
+  if (targetRole === 'clientA' || targetRole === 'serverB') args.push('--role=' + targetRole);
+  if (process.argv.includes('--autostart')) args.push('--autostart');
+  args.push('--elevated-relaunch');
 
   const escapedExe = exePath.replace(/'/g, "''");
   const escapedArgs = args.map((a) => `'${a.replace(/'/g, "''")}'`).join(', ');
 
   const psScript = `
     try {
-      Start-Process -FilePath '${escapedExe}' -ArgumentList @(${escapedArgs}) -Verb RunAs
+      Start-Process -FilePath '${escapedExe}' -ArgumentList @(${escapedArgs}) -Verb RunAs -ErrorAction Stop
       Write-Output "OK"
     } catch {
       Write-Error $_.Exception.Message
@@ -55,10 +71,13 @@ export async function relaunchAsAdmin(targetRole: 'serverB' | 'clientA' = 'serve
 
   // Release single instance lock before launching elevated instance
   app.releaseSingleInstanceLock();
-  const res = await runPowerShell(psScript, 15000);
+  const res = await runPowerShell(psScript, 120000);
   if (res.code !== 0) {
     // Re-acquire lock if user cancelled UAC prompt
-    app.requestSingleInstanceLock();
+    if (!app.requestSingleInstanceLock()) {
+      app.quit();
+      return { ok: true, message: '已有其他实例启动' };
+    }
     return {
       ok: false,
       message: `管理员提权已取消或失败: ${res.stderr.trim() || '用户拒绝 UAC 请求'}`,

@@ -118,9 +118,22 @@ export const App: React.FC = () => {
   }, []);
 
   useEffect(() => {
-    let unsubTunnel = () => {};
-    let unsubProcessTun = () => {};
-    let unsubLogs = () => {};
+    let disposed = false;
+    let tunnelUpdated = false;
+    let captureUpdated = false;
+    // Environment discovery can take longer than auto-connecting the tunnel.
+    // Subscribe first so an older snapshot cannot overwrite live startup events.
+    const unsubTunnel = window.relayApi.onTunnelStatus(next => {
+      tunnelUpdated = true;
+      setTunnelStatus(next);
+    });
+    const unsubProcessTun = window.relayApi.onProcessTunStatus(next => {
+      captureUpdated = true;
+      setProcessTunStatus(next);
+    });
+    const unsubLogs = window.relayApi.onLogEntry(entry =>
+      setLogs(prev => [...prev.slice(-399), entry])
+    );
 
     async function bootstrap() {
       const [env, loadedSettings, status, tunStatus, initialLogs] = await Promise.all([
@@ -130,11 +143,13 @@ export const App: React.FC = () => {
         window.relayApi.getProcessTunStatus(),
         window.relayApi.getLogs(),
       ]);
+      if (disposed) return;
       setEnvInfo(env);
       setSettings(loadedSettings);
-      setTunnelStatus(status);
-      setProcessTunStatus(tunStatus);
-      setLogs(initialLogs);
+      if (!tunnelUpdated) setTunnelStatus(status);
+      if (!captureUpdated) setProcessTunStatus(tunStatus);
+      const ids = new Set(initialLogs.map(entry => entry.id));
+      setLogs(prev => [...initialLogs, ...prev.filter(entry => !ids.has(entry.id))]);
 
       if (loadedSettings.role === 'serverB') {
         setActiveTab('serverDashboard');
@@ -142,16 +157,11 @@ export const App: React.FC = () => {
       } else {
         setActiveTab('dashboard');
       }
-
-      unsubTunnel = window.relayApi.onTunnelStatus((next) => setTunnelStatus(next));
-      unsubProcessTun = window.relayApi.onProcessTunStatus((next) => setProcessTunStatus(next));
-      unsubLogs = window.relayApi.onLogEntry((entry) =>
-        setLogs((prev) => [...prev.slice(-399), entry])
-      );
     }
 
     bootstrap();
     return () => {
+      disposed = true;
       unsubTunnel();
       unsubProcessTun();
       unsubLogs();

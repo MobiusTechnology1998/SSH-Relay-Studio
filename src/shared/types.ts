@@ -145,6 +145,7 @@ export interface AppSettings {
   activeNodeId: string | null;
   autoStart: boolean;
   autoConnectOnLaunch: boolean;
+  autoCaptureOnLaunch: boolean;
   minimizeToTray: boolean;
   customOpenSshDir?: string; // Optional path to newer Win32-OpenSSH directory (v9.8+)
   customHysteriaPath?: string; // Optional path to hysteria.exe binary

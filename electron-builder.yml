@@ -31,4 +31,5 @@ nsis:
   createDesktopShortcut: true
   createStartMenuShortcut: true
 portable:
+  requestExecutionLevel: admin
   artifactName: "${productName}-${version}-portable-x64.exe"

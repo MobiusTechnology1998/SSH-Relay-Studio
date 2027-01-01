@@ -1175,6 +1175,9 @@ textarea {
   box-shadow: 0 1px 4px #142c511c;
 }
 .proxy-control { flex-wrap: wrap; padding-bottom: 6px; }
+.dashboard-capture { padding: 16px 24px; }
+.dashboard-capture > div:first-child { flex: 1 1 240px; min-width: 0; }
+.dashboard-capture small { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .proxy-control strong { font-size: 16px; }
 .proxy-control small, .proxy-row small, .card > small {
   display: block;

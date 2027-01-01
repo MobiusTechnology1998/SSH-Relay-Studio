@@ -42,6 +42,7 @@ import {
 } from './clientA/keyManager';
 import { discoverRelatedApps } from './clientA/relatedApps';
 import { processTunManager } from './clientA/processTunManager';
+import { LaunchCapture } from './clientA/launchCapture';
 import { launchEntry, liveTarget } from './clientA/entryLauncher';
 import { tunnelManager } from './clientA/tunnelManager';
 import { logger } from './logger';
@@ -53,7 +54,7 @@ import {
   inspectHysteriaBinary,
   inspectSingBoxBinary,
 } from './platform/binaryMgr';
-import { checkIsAdmin, relaunchAsAdmin } from './platform/privilege';
+import { checkIsAdmin, elevateOnLaunch, relaunchAsAdmin } from './platform/privilege';
 import {
   detectOpenSshVersion,
   IS_WINDOWS,
@@ -97,6 +98,7 @@ import { settingsStore } from './store';
 let mainWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
 let isQuitting = false;
+const launchCapture = new LaunchCapture();
 
 function getResourcePath(filename: string): string {
   if (app.isPackaged) {
@@ -179,6 +181,7 @@ function updateTrayUI(): void {
         enabled: Boolean(activeNode) || isRunning,
         click: async () => {
           if (isRunning) {
+            launchCapture.cancel();
             if (processTunManager.isRunning()) {
               await processTunManager.stop();
             }
@@ -237,6 +240,7 @@ function updateTrayUI(): void {
     label: '彻底退出（停止隧道）',
     click: async () => {
       isQuitting = true;
+      launchCapture.cancel();
       await processTunManager.stop(true);
       await tunnelManager.stop(true);
       app.quit();
@@ -276,7 +280,7 @@ function createMainWindow(startHidden = false): void {
     },
   });
 
-  const devUrl = process.env.VITE_DEV_SERVER_URL;
+  const devUrl = !app.isPackaged && process.env.VITE_DEV_SERVER_URL;
   if (devUrl) {
     mainWindow.loadURL(devUrl);
   } else {
@@ -356,6 +360,10 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle('app:updateSettings', (_e, patch: Partial<AppSettings>) => {
     const updated = settingsStore.update(patch);
+    if (!updated.autoConnectOnLaunch || !updated.autoCaptureOnLaunch ||
+        (patch.activeNodeId !== undefined && patch.activeNodeId !== tunnelManager.getStatus().nodeId)) {
+      launchCapture.cancel();
+    }
     setCustomOpenSshDir(updated.customOpenSshDir);
     tunnelManager.setCustomHysteriaPath(updated.customHysteriaPath);
     updateTrayUI();
@@ -363,7 +371,10 @@ function registerIpcHandlers(): void {
   });
 
   ipcMain.handle('app:setRole', async (_e, role: AppRole) => {
-    if (role !== 'clientA') await processTunManager.stop(true);
+    if (role !== 'clientA') {
+      launchCapture.cancel();
+      await processTunManager.stop(true);
+    }
     const updated = settingsStore.update({ role });
     logger.info(
       'system',
@@ -436,6 +447,7 @@ function registerIpcHandlers(): void {
   });
 
   ipcMain.handle('clientA:stopTunnel', async () => {
+    launchCapture.cancel();
     if (processTunManager.isRunning()) {
       await processTunManager.stop();
     }
@@ -452,7 +464,10 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle('clientA:startProcessTun', (_e, nodeId?: string, scope: CaptureScope = 'selected') =>
     applyCapture(scope, nodeId));
-  ipcMain.handle('clientA:stopProcessTun', () => processTunManager.stop());
+  ipcMain.handle('clientA:stopProcessTun', () => {
+    launchCapture.cancel();
+    return processTunManager.stop();
+  });
   ipcMain.handle('clientA:reloadProcessTun', (_e, nodeId?: string, scope?: CaptureScope) =>
     applyCapture(scope ?? processTunManager.getStatus().scope ?? 'selected', nodeId));
   ipcMain.handle('clientA:launchEntry', (_e, id: string) =>
@@ -655,10 +670,14 @@ if (!gotLock) {
   app.quit();
 } else {
   app.on('second-instance', () => {
-    showMainWindow();
+    if (mainWindow || tray) showMainWindow();
   });
 
   app.whenReady().then(async () => {
+    const elevation = await elevateOnLaunch();
+    if (elevation?.ok) return;
+    if (elevation) logger.warn('system', '未获得管理员权限，将以普通权限运行。透明代理需要管理员权限。');
+
     // Handle CLI arguments (--role=serverB, --autostart)
     const roleArg = process.argv.find((a) => a.startsWith('--role='));
     if (roleArg) {
@@ -695,6 +714,13 @@ if (!gotLock) {
       if (status.state === 'error' && processTunManager.isRunning()) {
         logger.warn('clientA', '隧道异常，正在停止透明代理并恢复系统路由。');
         void processTunManager.stop(true);
+      }
+      const launchNode = launchCapture.take(status, settingsStore.load());
+      if (launchNode && !isQuitting && !processTunManager.isRunning()) {
+        logger.info('clientA', '启动连接已就绪，正在按已选应用开启透明代理。');
+        void applyCapture('selected', launchNode).then(result => {
+          if (!result.ok && !result.cancelled) logger.warn('clientA', '透明代理未自动开启 · ' + result.message);
+        }).catch(error => logger.error('clientA', '透明代理启动异常 · ' + (error as Error).message));
       }
       // Keep running per-process TUN synchronized if tunnel port/mode/engine changes
       if (status.state === 'connected' && processTunManager.getStatus().state === 'running') {
@@ -742,14 +768,17 @@ if (!gotLock) {
     if (settings.role === 'clientA' && settings.autoConnectOnLaunch) {
       const activeNode = settingsStore.getActiveNode();
       if (activeNode) {
+        if (!elevation) launchCapture.arm(activeNode.id, settings);
         logger.info('clientA', `触发启动自动连接节点: ${activeNode.name}`);
-        await tunnelManager.start(activeNode);
+        const result = await tunnelManager.start(activeNode);
+        if (!result.ok && !result.cancelled) launchCapture.cancel();
       }
     }
   });
 
   app.on('before-quit', async () => {
     isQuitting = true;
+    launchCapture.cancel();
     await processTunManager.stop(true);
     await tunnelManager.stop(true);
   });
