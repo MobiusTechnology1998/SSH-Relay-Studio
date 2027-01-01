@@ -2,9 +2,9 @@ import type { LogEntry } from './types';
 
 const WINDOW_MS = 60_000;
 
-// Only group known per-destination timeouts. Keep health checks, other DNS
-// failures and process-level errors separate, even when their text repeats.
-function timeoutLabel(entry: LogEntry): string | undefined {
+// Group repeated transport symptoms only. Keep health checks, other DNS
+// failures and process-level errors separate.
+function warningLabel(entry: LogEntry): string | undefined {
   if (entry.level !== 'warn') return;
   const { source, message } = entry;
   if (source === 'tunnel') {
@@ -15,6 +15,12 @@ function timeoutLabel(entry: LogEntry): string | undefined {
     }
   }
   if (source === 'clientA' && message.startsWith('[sing-box] ')) {
+    if (/connection: (?:open connection to \S+|listen packet connection) using outbound\/socks\[[^\]]+\]: EOF$/.test(message)) {
+      return '[sing-box] SOCKS 代理连接提前关闭 · EOF';
+    }
+    if (/dns: exchange failed for .+ dial TCP connection: EOF$/.test(message)) {
+      return '[sing-box] DNS 查询连接提前关闭 · EOF';
+    }
     const direct = message.match(/connection: open connection to (\S+:\d+) using outbound\/direct\[direct\]: dial tcp[46]? (\S+:\d+): i\/o timeout( · 进程 .+)?$/);
     if (direct) {
       const target = direct[1] === direct[2] ? direct[1] : direct[1] + ' → ' + direct[2];
@@ -29,7 +35,7 @@ export function summarizeLogs(logs: readonly LogEntry[]) {
   let warnings = 0;
   let errors = 0;
   for (const entry of logs) {
-    const label = timeoutLabel(entry);
+    const label = warningLabel(entry);
     if (label) {
       let group = groups.get(label);
       if (!group || entry.timestamp - group.first >= WINDOW_MS || entry.timestamp < group.first) {

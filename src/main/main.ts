@@ -142,7 +142,7 @@ function updateTrayUI(): void {
     disconnected: '未连接',
     connecting: '连接中...',
     connected: `已连接 (${status.healthyWorkers}/${status.poolSize} 通道 · :${status.localPort})`,
-    reconnecting: `自动重连中 (#${status.reconnectCount})`,
+    reconnecting: status.waitingForNetwork ? '等待本机网络恢复' : `自动重连中 (#${status.reconnectCount})`,
     error: '连接异常',
   };
 

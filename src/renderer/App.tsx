@@ -309,7 +309,7 @@ export const App: React.FC = () => {
                     tunnelStatus.state === 'connected'
                       ? `:${tunnelStatus.localPort}`
                       : tunnelStatus.state === 'reconnecting'
-                      ? '重连中'
+                      ? (tunnelStatus.waitingForNetwork ? '等待网络' : '重连中')
                       : tunnelStatus.state === 'connecting'
                       ? '连接中'
                       : tunnelStatus.state === 'error'

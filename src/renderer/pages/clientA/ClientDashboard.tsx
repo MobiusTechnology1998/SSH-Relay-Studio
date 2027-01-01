@@ -129,7 +129,9 @@ export const ClientDashboard: React.FC<ClientDashboardProps> = ({
     },
     reconnecting: {
       label:
-        retryCountdownSec !== null && retryCountdownSec > 0
+        tunnelStatus.waitingForNetwork
+          ? '等待本机网络恢复，恢复后自动连接'
+          : retryCountdownSec !== null && retryCountdownSec > 0
           ? `自动重连中（第 ${tunnelStatus.reconnectCount} 次，${retryCountdownSec}s 后重试）`
           : `断线自动重连中（第 ${tunnelStatus.reconnectCount} 次）`,
       badge: 'warn' as const,

@@ -32,7 +32,7 @@ const HEALTH_FAIL_THRESHOLD = 2;
 const RESUME_DEBOUNCE_MS = 5_000;
 
 async function terminateProcess(child: ChildProcess | null): Promise<void> {
-  if (!child || !child.pid) return;
+  if (!child?.pid || child.exitCode != null || child.signalCode != null) return;
   try {
     if (IS_WINDOWS) {
       await execCmd('taskkill', ['/F', '/T', '/PID', String(child.pid)], { timeoutMs: 5000 });
@@ -56,10 +56,11 @@ async function terminateProcess(child: ChildProcess | null): Promise<void> {
 export async function probeQuicRecoverability(
   node: NodeProfile,
   customBinaryPath?: string,
-  timeoutMs = 15_000
+  timeoutMs = 15_000,
+  signal?: AbortSignal
 ): Promise<boolean> {
   const bin = await inspectHysteriaBinary('clientA', customBinaryPath);
-  if (!bin.installed) return false;
+  if (!bin.installed || signal?.aborted) return false;
 
   let tempPort: number;
   try {
@@ -75,7 +76,8 @@ export async function probeQuicRecoverability(
     return false;
   }
 
-  const probeConfigPath = path.join(app.getPath('userData'), 'quic-recovery-probe.yaml');
+  if (signal?.aborted) return false;
+  const probeConfigPath = path.join(app.getPath('userData'), 'quic-recovery-' + tempPort + '.yaml');
   try {
     fs.mkdirSync(path.dirname(probeConfigPath), { recursive: true });
     fs.writeFileSync(probeConfigPath, yaml, 'utf8');
@@ -99,8 +101,13 @@ export async function probeQuicRecoverability(
         if (settled) return;
         settled = true;
         clearInterval(poll);
+        clearTimeout(deadline);
+        signal?.removeEventListener('abort', cancel);
         resolve(ok);
       };
+      const cancel = () => finish(false);
+      const deadline = setTimeout(cancel, timeoutMs);
+      signal?.addEventListener('abort', cancel, { once: true });
 
       const onOutput = (chunk: Buffer) => {
         const text = decodeSshOutputChunk(chunk).toLowerCase();
@@ -114,8 +121,10 @@ export async function probeQuicRecoverability(
       child?.once('error', () => finish(false));
       child?.once('exit', () => finish(false));
 
+      let checking = false;
       const poll = setInterval(async () => {
-        if (settled) return;
+        if (settled || checking) return;
+        checking = true;
         const listening = await isLocalPortListening(tempPort);
         if (settled) return;
 
@@ -127,8 +136,8 @@ export async function probeQuicRecoverability(
             Math.min(7000, Math.max(3000, timeoutMs - (Date.now() - startedAt)))
           );
           finish(probeRes.ok);
-        } else if (Date.now() - startedAt >= timeoutMs) {
-          finish(false);
+        } else {
+          checking = false;
         }
       }, 450);
     });
@@ -223,9 +232,13 @@ export class QuicTunnelEngine {
   }
 
   public async start(node: NodeProfile, customBinaryPath?: string): Promise<{ ok: boolean; message: string }> {
+    const starting = this.sessionEpoch + 1;
+    const cancelled = { ok: false, message: 'QUIC 启动已取消' };
     await this.stop();
+    if (starting !== this.sessionEpoch) return cancelled;
 
     const bin = await inspectHysteriaBinary('clientA', customBinaryPath);
+    if (starting !== this.sessionEpoch) return cancelled;
     if (!bin.installed) {
       const msg = '未检测到 Hysteria 2 客户端内核，请先在首页或「代理浏览器与工具」中一键下载或导入本地 hysteria.exe。';
       if (node.autoFallbackToSsh !== false) {
@@ -239,6 +252,7 @@ export class QuicTunnelEngine {
     let internalPort: number;
     try {
       internalPort = await findFreeLocalPort();
+      if (starting !== this.sessionEpoch) return cancelled;
     } catch (err) {
       return { ok: false, message: `无法分配 QUIC 本地内部端口: ${(err as Error).message}` };
     }
@@ -259,6 +273,10 @@ export class QuicTunnelEngine {
     try {
       this.balancer.setMixedHttpBridge(node.mode === 'socks5');
       await this.balancer.start(node.localPort);
+      if (starting !== this.sessionEpoch) {
+        await this.balancer.stop();
+        return cancelled;
+      }
     } catch (err) {
       return {
         ok: false,
@@ -624,8 +642,9 @@ export class QuicTunnelEngine {
       this.desiredRunning = false;
       this.sessionEpoch += 1;
       this.clearTimers();
+      const fallbackEpoch = this.sessionEpoch;
       await this.balancer.stop();
-      this.callbacks.onFallbackToSsh(reason);
+      if (fallbackEpoch === this.sessionEpoch) this.callbacks.onFallbackToSsh(reason);
       return;
     }
 
@@ -653,13 +672,30 @@ export class QuicTunnelEngine {
       this.reconnectTimer = null;
       if (!this.desiredRunning || epoch !== this.sessionEpoch) return;
       const bin = await inspectHysteriaBinary('clientA', this.customBinaryPath);
+      if (!this.desiredRunning || epoch !== this.sessionEpoch) return;
       if (!bin.installed) {
         await this.balancer.stop();
-        this.callbacks.onFallbackToSsh('Hysteria 2 二进制缺失');
+        if (epoch === this.sessionEpoch) this.callbacks.onFallbackToSsh('Hysteria 2 二进制缺失');
         return;
       }
       this.spawnClient(bin.path, epoch, true);
     }, delayMs);
+  }
+
+  // Address changes may leave an old socket listening with no usable route.
+  public async verifyNetwork(): Promise<boolean> {
+    const node = this.activeNode;
+    const port = this.internalPort;
+    const child = this.child;
+    if (!node || !port || !child) return false;
+    const result = await probeQuicTunnelHealth(node.mode, port, node.sshPort, 4000);
+    if (this.child !== child) return true;
+    if (result.ok) {
+      this.consecutiveHealthFailures = 0;
+      this.consecutiveStartupFailures = 0;
+      this.reconnectCount = 0;
+    }
+    return result.ok;
   }
 
   public handleSystemResume(): void {

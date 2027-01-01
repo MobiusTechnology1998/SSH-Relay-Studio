@@ -25,6 +25,8 @@ import {
   testTcpConnection,
 } from '../platform/shell';
 import { probeTunnelHealth } from './healthProbe';
+import { watchNetwork, type NetworkChange } from './clientNetwork';
+import { QuicRecovery } from './quicRecovery';
 import { findFreeLocalPort, LocalProxyBalancer } from './localProxyBalancer';
 import { probeQuicRecoverability, QuicTunnelEngine } from './quicEngine';
 
@@ -36,7 +38,6 @@ const HEALTH_FAIL_THRESHOLD = 2;
 const WORKER_STAGGER_MS = 350;
 const DRAIN_MAX_WAIT_MS = 30_000;
 const SSH_HANDSHAKE_POLL_LIMIT = 60; // 60 * 500ms = 30s tolerance for high-RTT lossy cross-border links
-const QUIC_RECOVERY_INTERVAL_MS = 5 * 60_000; // Silently probe QUIC recovery every 5 min during SSH fallback
 const RESUME_DEBOUNCE_MS = 5_000;
 
 interface PoolWorker {
@@ -60,7 +61,7 @@ interface PoolWorker {
   drainTimer: NodeJS.Timeout | null;
 }
 
-class TunnelManager {
+export class TunnelManager {
   private balancer: LocalProxyBalancer;
   private quicEngine: QuicTunnelEngine;
   private customHysteriaPath = '';
@@ -69,8 +70,11 @@ class TunnelManager {
   private metricsTimer: NodeJS.Timeout | null = null;
   private rotationTimer: NodeJS.Timeout | null = null;
   private resumeProbeTimer: NodeJS.Timeout | null = null;
-  private quicRecoveryTimer: NodeJS.Timeout | null = null;
-  private quicRecoveryInFlight = false;
+  private recovery?: QuicRecovery;
+  private unwatch?: () => void;
+  private networkRevision = 0;
+  private commandId = 0;
+  private closing: Promise<void> = Promise.resolve();
   private lastResumeAt = 0;
   private desiredRunning = false;
   private runningQuicMode = false;
@@ -234,15 +238,10 @@ class TunnelManager {
       clearTimeout(this.resumeProbeTimer);
       this.resumeProbeTimer = null;
     }
-    if (this.quicRecoveryTimer) {
-      clearInterval(this.quicRecoveryTimer);
-      this.quicRecoveryTimer = null;
-    }
-    this.quicRecoveryInFlight = false;
   }
 
   private async killChildProcess(child: ChildProcess | null): Promise<void> {
-    if (!child || !child.pid) return;
+    if (!child?.pid || child.exitCode != null || child.signalCode != null) return;
     try {
       if (IS_WINDOWS) {
         await execCmd('taskkill', ['/F', '/T', '/PID', String(child.pid)], { timeoutMs: 5000 });
@@ -276,6 +275,7 @@ class TunnelManager {
 
     const healthyList = workerList.filter((w) => w.state === 'healthy');
     const healthyCount = healthyList.length;
+    this.recovery?.update(healthyCount > 0);
     const primaryHealthy = healthyList[0] ?? workerList.find((w) => w.pid !== null) ?? null;
 
     const latencies = healthyList
@@ -331,13 +331,20 @@ class TunnelManager {
       return { ok: false, message: '节点主机地址不能为空' };
     }
 
-    // Stop any previous pool or QUIC engine cleanly
-    if (this.desiredRunning || this.runningQuicMode || this.workers.size > 0) {
-      await this.stop(true);
-    }
-
-    // Check if local port is already occupied by another process
+    const command = ++this.commandId;
+    const cancelled = { ok: false, cancelled: true, message: '连接已取消' };
+    this.stopWatching();
+    if (this.desiredRunning || this.runningQuicMode || this.workers.size) this.closeTransports();
+    await this.closing;
+    if (command !== this.commandId) return cancelled;
     const portBusy = await isLocalPortListening(node.localPort);
+    if (command !== this.commandId) return cancelled;
+    this.emit({
+      state: 'connecting', waitingForNetwork: false, nodeId: node.id, nodeName: node.name,
+      mode: node.mode, activeEngine: node.engine === 'hysteria2' ? 'hysteria2' : 'openssh',
+      fallbackActive: false, healthyWorkers: 0, localPort: node.localPort, workers: [],
+      nextRetryAt: null, lastError: null, diagnosticHint: null, connectedSince: null, pid: null,
+    });
     if (portBusy) {
       const msg = `本地端口 127.0.0.1:${node.localPort} 已被其他进程占用，请更换端口或先清理旧进程。`;
       logger.warn('tunnel', msg);
@@ -368,14 +375,20 @@ class TunnelManager {
 
     this.activeNode = { ...node };
     const configHash = computeNodeConfigHash(node);
+    const unwatch = watchNetwork(event => {
+      if (this.unwatch === unwatch) void this.networkChanged(event);
+    });
+    this.unwatch = unwatch;
 
     if (node.engine === 'hysteria2') {
       this.runningQuicMode = true;
       this.desiredRunning = true;
       const res = await this.quicEngine.start(node, this.customHysteriaPath);
+      if (command !== this.commandId) return cancelled;
       if (res.ok) {
         this.emit({ runningConfigHash: configHash });
       } else {
+        this.stopWatching();
         this.runningQuicMode = false;
         this.desiredRunning = false;
         this.emit({
@@ -398,12 +411,20 @@ class TunnelManager {
     isFallback: boolean
   ): Promise<ActionResult<TunnelStatus>> {
     this.runningQuicMode = false;
+    const command = this.commandId;
     const configHash = computeNodeConfigHash(node);
 
     try {
       this.balancer.setMixedHttpBridge(node.mode === 'socks5');
       await this.balancer.start(node.localPort);
+      if (command !== this.commandId) {
+        await this.balancer.stop();
+        return { ok: false, cancelled: true, message: '连接已取消' };
+      }
     } catch (err) {
+      if (command !== this.commandId) return { ok: false, cancelled: true, message: '连接已取消' };
+      this.stopWatching();
+      this.desiredRunning = false;
       const msg = `本地代理调度器无法监听 127.0.0.1:${node.localPort}: ${(err as Error).message}`;
       logger.error('tunnel', msg);
       this.emit({
@@ -514,48 +535,17 @@ class TunnelManager {
       }, stepMs);
     }
 
-    // When fallen back from QUIC to OpenSSH, periodically probe QUIC/UDP recovery in isolation
-    // so temporary ISP UDP QoS blackholes do not trap the session on OpenSSH forever.
     if (isFallback && node.engine === 'hysteria2') {
-      logger.info(
-        'tunnel',
-        `[QUIC 回退] 已开启后台静默探活：每 ${Math.round(QUIC_RECOVERY_INTERVAL_MS / 60_000)} 分钟检测一次 QUIC/UDP 恢复情况，恢复后自动切回高速 QUIC 引擎。`
+      logger.info('tunnel', '[QUIC 回退] 已开启自适应探测，网络恢复后优先验证 QUIC。');
+      this.recovery = new QuicRecovery(
+        signal => probeQuicRecoverability(node, this.customHysteriaPath, 15_000, signal),
+        () => {
+          if (!this.desiredRunning || epoch !== this.sessionEpoch || this.runningQuicMode) return;
+          logger.success('tunnel', '[QUIC 自动恢复] 端到端验证通过，正在切回 QUIC。');
+          void this.start(node);
+        },
       );
-      this.quicRecoveryTimer = setInterval(async () => {
-        if (
-          !this.desiredRunning ||
-          this.runningQuicMode ||
-          epoch !== this.sessionEpoch ||
-          this.quicRecoveryInFlight ||
-          !this.activeNode
-        ) {
-          return;
-        }
-        this.quicRecoveryInFlight = true;
-        try {
-          const targetNode = this.activeNode;
-          const recovered = await probeQuicRecoverability(
-            targetNode,
-            this.customHysteriaPath,
-            15_000
-          );
-          if (
-            recovered &&
-            this.desiredRunning &&
-            !this.runningQuicMode &&
-            epoch === this.sessionEpoch &&
-            this.activeNode
-          ) {
-            logger.success(
-              'tunnel',
-              '[QUIC 自动恢复] 检测到设备 B QUIC/UDP 通道已恢复可用，正在从 OpenSSH 回退池自动切回 QUIC 加速引擎...'
-            );
-            void this.start(this.activeNode);
-          }
-        } finally {
-          this.quicRecoveryInFlight = false;
-        }
-      }, QUIC_RECOVERY_INTERVAL_MS);
+      this.recovery.update(false);
     }
 
     return {
@@ -1051,22 +1041,11 @@ class TunnelManager {
   }
 
   private async abortPoolWithFatalError(reason: string, hint: string | null): Promise<void> {
-    this.sessionEpoch += 1;
-    this.desiredRunning = false;
-    this.runningQuicMode = false;
-    this.clearGlobalTimers();
-
-    const toKill: Promise<void>[] = [];
-    for (const w of this.workers.values()) {
-      this.clearWorkerTimers(w);
-      const child = w.child;
-      w.child = null;
-      w.state = 'stopped';
-      toKill.push(this.killChildProcess(child));
-    }
-    this.workers.clear();
-    await Promise.all(toKill);
-    await this.balancer.stop();
+    this.stopWatching();
+    const command = ++this.commandId;
+    this.closeTransports();
+    await this.closing;
+    if (command !== this.commandId) return;
 
     logger.error('tunnel', `检测到认证/指纹/配置错误，已暂停连接池自动重连: ${reason}`);
     this.emit({
@@ -1098,9 +1077,12 @@ class TunnelManager {
     if (now - this.lastResumeAt < RESUME_DEBOUNCE_MS) return;
     this.lastResumeAt = now;
 
-    const epoch = this.sessionEpoch;
     logger.info('tunnel', '检测到系统休眠唤醒，正在快速校验所有连接池通道...');
+    this.checkPoolAfterChange(1500);
+  }
 
+  private checkPoolAfterChange(delay = 0) {
+    const epoch = this.sessionEpoch;
     if (this.resumeProbeTimer) {
       clearTimeout(this.resumeProbeTimer);
     }
@@ -1109,7 +1091,8 @@ class TunnelManager {
       this.resumeProbeTimer = null;
       if (!this.desiredRunning || epoch !== this.sessionEpoch) return;
 
-      for (const w of Array.from(this.workers.values())) {
+      await Promise.all(Array.from(this.workers.values(), async w => {
+        w.consecutiveHealthFailures = 0;
         if (w.reconnectTimer) {
           clearTimeout(w.reconnectTimer);
           w.reconnectTimer = null;
@@ -1122,27 +1105,78 @@ class TunnelManager {
             // Wake probe failed once: rebuild immediately instead of waiting for 2nd interval
             logger.warn(
               'tunnel',
-              `[通道 #${w.slotIndex + 1}] 休眠唤醒后已失效，立即重建...`
+              `[通道 #${w.slotIndex + 1}] 网络恢复检查失败，立即重建...`
             );
             this.balancer.removeBackend(w.id);
             w.reconnectCount = 0;
-            w.stderrBuffer = '系统休眠唤醒后连接失效';
+            w.stderrBuffer = '网络恢复检查失败';
             await this.killChildProcess(w.child);
           }
         }
-      }
-    }, 1500);
+      }));
+    }, delay);
   }
 
-  public async stop(silent = false): Promise<ActionResult<TunnelStatus>> {
+  private stopWatching() {
+    this.networkRevision++;
+    this.unwatch?.();
+    this.unwatch = undefined;
+  }
+
+  private async networkChanged(event: NetworkChange) {
+    const node = this.activeNode;
+    if (!node) return;
+    if (event === 'offline') {
+      if (this.status.waitingForNetwork) return;
+      ++this.commandId;
+      ++this.networkRevision;
+      this.closeTransports();
+      logger.warn('tunnel', '本机网络出口不可用，已暂停重连，等待网络恢复。');
+      this.emit({
+        state: 'reconnecting', waitingForNetwork: true, nextRetryAt: null,
+        reconnectCount: 0, connectedSince: null, healthyWorkers: 0, pid: null,
+        activeConnections: 0, workers: [], speedUpBps: 0, speedDownBps: 0,
+        lastHealthLatencyMs: null, lastError: null, diagnosticHint: null,
+      });
+      return;
+    }
+    const waiting = this.status.waitingForNetwork;
+    if (event === 'unknown') {
+      logger.warn('tunnel', '无法读取网络状态，将继续使用常规隧道探活和重连。');
+      if (!waiting) return;
+    }
+    if (event === 'online' && this.status.state === 'connected' && !this.recovery) return;
+    const revision = ++this.networkRevision;
+    if (waiting || this.status.healthyWorkers === 0) {
+      logger.info('tunnel', waiting && event !== 'unknown'
+        ? '本机网络出口已恢复，正在按节点原设置重新连接。'
+        : '正在重新连接节点，已清除旧的重试等待。');
+      await this.start(node);
+      return;
+    }
+    if (this.runningQuicMode) {
+      logger.info('tunnel', '网络地址或网关变化，正在确认 QUIC 通道是否可用。');
+      const healthy = await this.quicEngine.verifyNetwork();
+      if (!healthy && revision === this.networkRevision && this.runningQuicMode) {
+        await this.start(node);
+      }
+    } else {
+      // Keep working SSH connections until the isolated QUIC probe succeeds.
+      this.recovery?.update(true, true);
+      this.checkPoolAfterChange();
+    }
+  }
+
+  private closeTransports() {
     this.sessionEpoch += 1;
     this.desiredRunning = false;
     this.runningQuicMode = false;
     this.clearGlobalTimers();
-
-    await this.quicEngine.stop();
-
-    const toKill: Promise<void>[] = [];
+    const toKill: Promise<void>[] = [this.closing, this.quicEngine.stop(), this.balancer.stop()];
+    if (this.recovery) {
+      toKill.push(this.recovery.stop());
+      this.recovery = undefined;
+    }
     for (const w of this.workers.values()) {
       this.clearWorkerTimers(w);
       const child = w.child;
@@ -1152,8 +1186,15 @@ class TunnelManager {
     }
     this.workers.clear();
 
-    await Promise.all(toKill);
-    await this.balancer.stop();
+    this.closing = Promise.all(toKill).then(() => undefined);
+  }
+
+  public async stop(silent = false): Promise<ActionResult<TunnelStatus>> {
+    const command = ++this.commandId;
+    this.stopWatching();
+    this.closeTransports();
+    await this.closing;
+    if (command !== this.commandId) return { ok: true, message: '旧连接已停止' };
 
     if (!silent) {
       logger.info('tunnel', '已手动断开隧道连接并停止所有后台守护进程。');
@@ -1161,6 +1202,7 @@ class TunnelManager {
 
     this.emit({
       state: 'disconnected',
+      waitingForNetwork: false,
       fallbackActive: false,
       pid: null,
       connectedSince: null,
@@ -1189,7 +1231,6 @@ class TunnelManager {
     }
     const target = this.activeNode;
     logger.info('tunnel', '收到手动「立即重连」指令，正在重建隧道...');
-    await this.stop(true);
     return this.start(target);
   }
 

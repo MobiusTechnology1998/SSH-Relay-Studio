@@ -50,7 +50,7 @@ export const LogDrawer: React.FC<LogDrawerProps> = ({
             {visibleLogs.length} 条
           </span>
           {warnings > 0 && (
-            <span className="badge badge-warn" title="同一目标 60 秒内的同类连接超时合并显示" style={{ padding: '1px 7px', fontSize: 11 }}>
+            <span className="badge badge-warn" title="60 秒内同一目标的超时合并显示，代理和 DNS 的 EOF 分别汇总" style={{ padding: '1px 7px', fontSize: 11 }}>
               告警 {warnings}
             </span>
           )}

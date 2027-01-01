@@ -183,6 +183,7 @@ export interface TunnelWorkerSummary {
 }
 
 export interface TunnelStatus {
+  waitingForNetwork?: boolean;
   state: TunnelStatusState;
   nodeId: string | null;
   nodeName: string | null;

@@ -490,7 +490,7 @@ export const ClientNodes: React.FC<ClientNodesProps> = ({
                           setEditing({ ...editing, autoFallbackToSsh: e.target.checked })
                         }
                       />
-                      <span>UDP 被屏蔽/握手失败时，自动无缝回退至 OpenSSH 多隧道连接池（后台每 5 分钟探测恢复后自动切回 QUIC）</span>
+                      <span>QUIC 连续失败时回退到 OpenSSH，后台逐步延长探测间隔，网络恢复后优先验证并切回 QUIC</span>
                     </label>
                   </div>
                 )}
